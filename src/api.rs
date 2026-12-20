@@ -20,6 +20,46 @@ pub struct Client {
     pub auth: Auth,
 }
 
+impl Track {
+    /// What makes two uploads "the same song": the title without version
+    /// tags ("(Remastered 2006)", "[Official Video]", "(feat. X)",
+    /// "- Live at ...") and the first artist, both folded to lowercase
+    /// letters and digits. Radio often offers several uploads of one song.
+    pub fn song_key(&self) -> String {
+        format!("{}|{}", base_title(&self.title), fold(self.artist.split([',', '&']).next().unwrap_or("")))
+    }
+}
+
+fn fold(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// The title with bracketed parts, a " - ..." suffix and "feat./ft." credits removed.
+fn base_title(title: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0i32;
+    for c in title.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = (depth - 1).max(0),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    let lower = out.to_lowercase();
+    let mut cut = lower.len();
+    for sep in [" - ", " – ", " — ", " feat. ", " feat ", " ft. ", " featuring "] {
+        if let Some(i) = lower.find(sep) {
+            // Keep the part before; a title that *starts* with a dash keeps it all.
+            if i > 0 {
+                cut = cut.min(i);
+            }
+        }
+    }
+    let base = fold(&lower[..cut]);
+    if base.is_empty() { fold(title) } else { base }
+}
+
 /// A Google account the cookies can act as (a browser can be signed in to
 /// several; X-Goog-AuthUser picks one).
 #[derive(Debug, Clone)]
@@ -294,4 +334,37 @@ fn parse_panel_item(item: &Value) -> Option<Track> {
     let duration = item["lengthText"]["runs"][0]["text"].as_str().unwrap_or("").to_string();
     let thumb = last_thumb(&item["thumbnail"]["thumbnails"]);
     Some(Track { video_id, title, artist, album, duration, thumb })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Track;
+
+    fn key(title: &str, artist: &str) -> String {
+        Track { title: title.into(), artist: artist.into(), ..Default::default() }.song_key()
+    }
+
+    #[test]
+    fn versions_of_one_song_match() {
+        let k = key("Teardrop", "Massive Attack");
+        for (t, a) in [
+            ("Teardrop (feat. Elizabeth Fraser)", "Massive Attack"),
+            ("Teardrop [Official Video]", "Massive Attack"),
+            ("Teardrop - Remastered 2019", "Massive Attack, Elizabeth Fraser"),
+            ("TEARDROP (Live)", "Massive Attack & Elizabeth Fraser"),
+            ("Teardrop feat. Elizabeth Fraser", "Massive Attack"),
+        ] {
+            assert_eq!(key(t, a), k, "{t} / {a}");
+        }
+    }
+
+    #[test]
+    fn different_songs_differ() {
+        // Same title, other artist (a cover, or another song).
+        assert_ne!(key("Roads", "Portishead"), key("Roads", "J.Ryder"));
+        assert_ne!(key("Sour Times", "Portishead"), key("Sour Sour Times", "Portishead"));
+        // A title that is all brackets or starts with a dash is kept whole.
+        assert_ne!(key("(Exchange)", "Massive Attack"), key("(Unfinished Sympathy)", "Massive Attack"));
+        assert_ne!(key("- Part 1", "X"), key("- Part 2", "X"));
+    }
 }

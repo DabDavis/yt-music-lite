@@ -423,19 +423,29 @@ impl Engine {
     }
 
     fn add_radio(&mut self, seed: &str, play: bool, tracks: Vec<Track>) {
-        let have: HashSet<&str> = self.queue.iter().map(|t| t.video_id.as_str()).collect();
+        // Skip what the queue already has, by video id and by song: radio
+        // offers other uploads of the same song (remaster, video, single)
+        // under other ids, and each top-up is a new station.
+        let mut ids: HashSet<String> = self.queue.iter().map(|t| t.video_id.clone()).collect();
+        let mut songs: HashSet<String> = self.queue.iter().map(|t| t.song_key()).collect();
+        let mut fresh = |t: &Track| ids.insert(t.video_id.clone()) & songs.insert(t.song_key());
         if play {
             // Seed first (radio usually returns it first anyway), then the station.
+            let seed_track = tracks
+                .iter()
+                .find(|t| t.video_id == seed)
+                .cloned()
+                .or_else(|| self.results.iter().find(|t| t.video_id == seed).cloned());
             let mut list: Vec<Track> = Vec::new();
-            let seed_track = tracks.iter().find(|t| t.video_id == seed).cloned();
-            if let Some(t) = seed_track.or_else(|| self.results.iter().find(|t| t.video_id == seed).cloned()) {
+            if let Some(t) = seed_track {
+                fresh(&t);
                 list.push(t);
             }
-            list.extend(tracks.into_iter().filter(|t| t.video_id != seed && !have.contains(t.video_id.as_str())));
+            list.extend(tracks.into_iter().filter(|t| t.video_id != seed && fresh(t)));
             self.status = format!("Radio: {} tracks queued", list.len());
             self.enqueue(list, true);
         } else {
-            let new: Vec<Track> = tracks.into_iter().filter(|t| !have.contains(t.video_id.as_str())).take(20).collect();
+            let new: Vec<Track> = tracks.into_iter().filter(|t| fresh(t)).take(20).collect();
             if new.is_empty() {
                 // Nothing new from this seed; stop asking until the queue changes.
                 self.auto_radio = false;

@@ -89,6 +89,7 @@ fn main() {
                 None => println!("  no result {}", n()),
             },
             "play" => e.play_index(n()),
+            "playlast" => e.play_index(e.queue.len().saturating_sub(1)),
             "next" => e.next(),
             "prev" => e.prev(),
             "pause" => e.toggle_pause(),
@@ -113,6 +114,17 @@ fn main() {
                 }
                 if e.queue.len() > 12 {
                     println!("  ... {} more", e.queue.len() - 12);
+                }
+            }
+            "dups" => {
+                let mut groups: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+                for t in &e.queue {
+                    groups.entry(t.song_key()).or_default().push(format!("{} - {}", t.artist, t.title));
+                }
+                let d: Vec<_> = groups.values().filter(|v| v.len() > 1).collect();
+                println!("  {} tracks, {} songs more than once", e.queue.len(), d.len());
+                for v in d {
+                    println!("    {}", v.join("  |  "));
                 }
             }
             _ => println!("  unknown command"),
