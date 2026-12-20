@@ -1,0 +1,27 @@
+# Build and test on Linux, Windows and macOS for every push and pull request.
+name: CI
+on:
+  push:
+    branches: ["**"]
+    tags-ignore: ["**"]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: ALSA headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: cargo build --release --all-targets
+      - run: cargo test --release --lib
+      # No sign-in here: checks that the binary starts and lists browsers.
+      - run: cargo run --release --bin ytm -- --help
+      - run: cargo run --release --bin ytm -- --browsers

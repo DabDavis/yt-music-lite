@@ -16,13 +16,11 @@
 
 use std::time::{Duration, Instant};
 use ytm::api::Client;
-use ytm::auth::Auth;
 use ytm::engine::Engine;
 
 fn main() {
     let script = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
-    let cookies = format!("{}/.config/ytm/cookies.txt", std::env::var("HOME").unwrap_or_default());
-    let auth = std::fs::read_to_string(&cookies).map(|t| Auth::from_cookies_txt(&t)).unwrap_or_default();
+    let auth = ytm::auth::load();
     let mut e = Engine::new(Client::new(auth));
     e.set_volume(0.4);
     let t0 = Instant::now();

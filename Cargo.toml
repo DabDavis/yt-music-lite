@@ -17,8 +17,22 @@ rusqlite = { version = "0.38", features = ["bundled"] }
 aes = "0.8"
 cbc = "0.1"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-secret-service = { version = "6", features = ["crypto-rust"] }
+dirs = "7"
+# Chromium cookie values: AES-GCM (Windows) and base64 (Windows' Local State).
+aes-gcm = "0.11"
+base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [profile.release]
 opt-level = 3
+
+# The key to Chromium's cookies: the desktop keyring (Secret Service) on
+# Linux and the BSDs, the Keychain on macOS, DPAPI on Windows.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+secret-service = { version = "6", features = ["crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console"] }

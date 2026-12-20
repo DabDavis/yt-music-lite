@@ -6,12 +6,15 @@
 //! c clear · R auto-radio. Mouse: click selects, double-click plays,
 //! right-click for a menu.
 
+// Windows: a window app, not a console one (no black box behind it). The
+// command-line options attach to the terminal they were run from instead.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use eframe::egui::{self, Align, Align2, Color32, FontId, Key, Rect, RichText, Sense, TextureHandle, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use ytm::api::{Client, Track};
-use ytm::auth::Auth;
 use ytm::engine::Engine;
 
 const ROW_H: f32 = 22.0;
@@ -20,8 +23,29 @@ const ACCENT: Color32 = Color32::from_rgb(0xff, 0x45, 0x45);
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if !args.is_empty() {
+        // SAFETY: plain Win32 call; fails harmlessly when there is no parent console.
+        unsafe { windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS) };
+    }
     match args.first().map(String::as_str) {
         Some("--login") => std::process::exit(cli_login(args.get(1).map(String::as_str))),
+        Some("--import") => {
+            let Some(file) = args.get(1) else {
+                eprintln!("usage: ytm --import cookies.txt");
+                std::process::exit(2);
+            };
+            std::process::exit(match ytm::login::import(std::path::Path::new(file)) {
+                Ok((path, n)) => {
+                    println!("Signed in: {n} cookies saved to {} (private to your user).", path.display());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            });
+        }
         Some("--logout") => std::process::exit(match ytm::login::logout() {
             Ok(()) => {
                 println!("Signed out (removed the saved cookies).");
@@ -39,16 +63,12 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         Some("-h" | "--help") => {
-            println!("ytm                     run\nytm --login [BROWSER[:PROFILE]]   sign in with a browser's YouTube cookies\n                        (firefox, chromium, chrome, brave, edge, vivaldi; default: the\n                        most recently used profile that is signed in)\nytm --browsers          list the browser profiles found\nytm --logout            forget the saved cookies");
+            println!("ytm                     run\nytm --login [BROWSER[:PROFILE]]   sign in with a browser's YouTube cookies\n                        (firefox, chromium, chrome, brave, edge, vivaldi; default: the\n                        most recently used profile that is signed in)\nytm --import FILE       sign in with a cookies.txt exported by a browser extension\nytm --browsers          list the browser profiles found\nytm --logout            forget the saved cookies");
             return Ok(());
         }
         _ => {}
     }
-    let cookies = std::env::var_os("YTM_COOKIES")
-        .map(std::path::PathBuf::from)
-        .or_else(|| ytm::auth::config_dir().map(|d| d.join("cookies.txt")))
-        .unwrap_or_default();
-    let mut auth = std::fs::read_to_string(&cookies).map(|t| Auth::from_cookies_txt(&t)).unwrap_or_default();
+    let mut auth = ytm::auth::load();
     // Which Google account: $YTM_AUTHUSER, else the one last chosen in the
     // app, else (once listed) the first Premium one.
     let chosen = std::env::var("YTM_AUTHUSER").ok().and_then(|s| s.parse::<u32>().ok()).or_else(ytm::auth::saved_account);
@@ -96,6 +116,8 @@ struct App {
     profiles: Vec<ytm::login::Profile>,
     login_job: Option<Receiver<Result<String, String>>>,
     login_msg: String,
+    /// The cookies.txt path typed into the sign-in window.
+    import_path: String,
 }
 
 impl App {
@@ -108,7 +130,7 @@ impl App {
         e.status = if e.signed_in() {
             "Signed in. Press / to search, L for liked songs, H for history.".into()
         } else {
-            "Not signed in: use Sign in (bottom right), or run  ytm --login. Press / to search.".into()
+            "Not signed in: use Sign in (bottom right). Press / to search.".into()
         };
         App {
             e,
@@ -123,6 +145,7 @@ impl App {
             profiles: if signed_in { Vec::new() } else { ytm::login::profiles() },
             login_job: None,
             login_msg: String::new(),
+            import_path: String::new(),
         }
     }
 
@@ -312,9 +335,7 @@ impl App {
                 self.login_job = None;
                 match r {
                     Ok(msg) => {
-                        let cookies = ytm::auth::config_dir().map(|d| d.join("cookies.txt")).unwrap_or_default();
-                        let auth = std::fs::read_to_string(&cookies).map(|t| Auth::from_cookies_txt(&t)).unwrap_or_default();
-                        self.e.set_auth(auth);
+                        self.e.set_auth(ytm::auth::load());
                         self.e.status = msg;
                         self.login_open = false;
                     }
@@ -328,6 +349,11 @@ impl App {
         let mut open = true;
         let busy = self.login_job.is_some();
         let mut start = None;
+        let mut import: Option<std::path::PathBuf> = None;
+        // A cookies.txt dropped onto the window.
+        if !busy {
+            import = ctx.input(|i| i.raw.dropped_files.iter().next().map(|f| f.path().to_path_buf()));
+        }
         egui::Window::new("Sign in to YouTube Music")
             .collapsible(false)
             .resizable(false)
@@ -345,17 +371,35 @@ impl App {
                         start = Some(i);
                     }
                 }
+                ui.add_space(10.0);
+                ui.label("Or use a cookies.txt exported with a browser extension (any browser): drop it on this window, or enter its path:");
+                ui.horizontal(|ui| {
+                    let r = ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.import_path).hint_text("cookies.txt").desired_width(300.0));
+                    let go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if (ui.add_enabled(!busy && !self.import_path.trim().is_empty(), egui::Button::new("Import")).clicked() || go)
+                        && !self.import_path.trim().is_empty()
+                    {
+                        import = Some(std::path::PathBuf::from(self.import_path.trim().trim_matches('"')));
+                    }
+                });
                 ui.add_space(8.0);
                 if busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Reading cookies… (your keyring may ask to be unlocked)");
+                        ui.label(if cfg!(target_os = "macos") {
+                            "Reading cookies… (macOS may ask to allow access to the Keychain)"
+                        } else if cfg!(windows) {
+                            "Reading cookies…"
+                        } else {
+                            "Reading cookies… (your keyring may ask to be unlocked)"
+                        });
                     });
                 } else if !self.login_msg.is_empty() {
                     ui.colored_label(ACCENT, &self.login_msg);
                 }
                 ui.add_space(4.0);
-                ui.label(RichText::new("The cookies are saved in ~/.config/ytm/cookies.txt, readable only by you. Nothing is sent anywhere but YouTube.").small().color(Color32::GRAY));
+                let saved = ytm::auth::config_dir().map(|d| d.join("cookies.txt").display().to_string()).unwrap_or_default();
+                ui.label(RichText::new(format!("The cookies are saved in {saved}, readable only by you. Nothing is sent anywhere but YouTube.")).small().color(Color32::GRAY));
             });
         if !open {
             self.login_open = false;
@@ -366,6 +410,16 @@ impl App {
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let r = ytm::login::login(&p).map(|(_, n)| format!("Signed in from {} ({n} cookies)", p.label()));
+                let _ = tx.send(r);
+                ctx.request_repaint();
+            });
+            self.login_job = Some(rx);
+            self.login_msg.clear();
+        } else if let Some(file) = import {
+            let (tx, rx) = channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let r = ytm::login::import(&file).map(|(_, n)| format!("Signed in from {} ({n} cookies)", file.display()));
                 let _ = tx.send(r);
                 ctx.request_repaint();
             });

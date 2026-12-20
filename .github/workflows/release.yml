@@ -1,0 +1,100 @@
+# On a version tag (v1.2.3): build every platform and publish a GitHub
+# release with the files and their SHA-256 sums.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y libasound2-dev
+          pip install ziglang
+          cargo install --locked cargo-zigbuild
+      - name: Build (glibc 2.28)
+        run: ARCH=${{ matrix.arch }} ./build-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/ytm-${{ matrix.arch }}-linux
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        shell: bash
+        run: |
+          # The C runtime linked in: no Visual C++ redistributable needed.
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --bin ytm --target x86_64-pc-windows-msvc
+          mkdir -p dist && cp target/x86_64-pc-windows-msvc/release/ytm.exe dist/ytm-x86_64-windows.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/ytm-x86_64-windows.exe
+
+  macos:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build (Apple Silicon and Intel)
+        run: |
+          cargo build --release --bin ytm --target aarch64-apple-darwin
+          cargo build --release --bin ytm --target x86_64-apple-darwin
+      - name: ytm.app (universal, ad-hoc signed)
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          app=dist/ytm.app/Contents
+          mkdir -p "$app/MacOS"
+          lipo -create -output "$app/MacOS/ytm" target/aarch64-apple-darwin/release/ytm target/x86_64-apple-darwin/release/ytm
+          sed "s/VERSION/$version/g" packaging/macos/Info.plist > "$app/Info.plist"
+          codesign --force --deep -s - dist/ytm.app
+          lipo -info "$app/MacOS/ytm"
+          cd dist && ditto -c -k --keepParent ytm.app ytm-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/ytm-macos.zip
+
+  publish:
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          chmod +x ytm-*-linux
+          sha256sum ytm-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          notes=../packaging/release-notes.md
+          [ -f "$notes" ] || notes=/dev/null
+          gh release create "$GITHUB_REF_NAME" ytm-* SHA256SUMS.txt --title "ytm ${GITHUB_REF_NAME#v}" --notes-file "$notes" --verify-tag

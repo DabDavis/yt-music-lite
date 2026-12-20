@@ -4,18 +4,15 @@
 //!     streamtest [QUERY]          (default: "never gonna give you up")
 //!     streamtest --id VIDEO_ID    (skip the search)
 //!
-//! Cookies: ~/.config/ytm/cookies.txt (from `ytm --login`), or $YTM_COOKIES.
+//! Cookies: the saved sign-in (`ytm --login`), or $YTM_COOKIES.
 
 use std::time::Instant;
 use ytm::api::Client;
-use ytm::auth::Auth;
 use ytm::stream::{self, AudioFormat, Timings};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cookies = std::env::var("YTM_COOKIES")
-        .unwrap_or_else(|_| format!("{}/.config/ytm/cookies.txt", std::env::var("HOME").unwrap_or_default()));
-    let auth = std::fs::read_to_string(&cookies).map(|t| Auth::from_cookies_txt(&t)).unwrap_or_default();
+    let auth = ytm::auth::load();
     println!("cookies: {}", if auth.signed_in() { "signed in" } else { "none (signed out)" });
     let c = Client::new(auth);
 

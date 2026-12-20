@@ -11,7 +11,6 @@
 
 use std::time::{Duration, Instant};
 use ytm::api::Client;
-use ytm::auth::Auth;
 use ytm::player::Player;
 use ytm::source::HttpSource;
 use ytm::stream::{self, Timings};
@@ -37,9 +36,7 @@ fn main() {
         false
     };
 
-    let cookies = std::env::var("YTM_COOKIES")
-        .unwrap_or_else(|_| format!("{}/.config/ytm/cookies.txt", std::env::var("HOME").unwrap_or_default()));
-    let auth = std::fs::read_to_string(&cookies).map(|t| Auth::from_cookies_txt(&t)).unwrap_or_default();
+    let auth = ytm::auth::load();
     let c = Client::new(auth);
     let t_start = Instant::now();
 

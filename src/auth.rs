@@ -62,12 +62,24 @@ impl Auth {
     }
 }
 
-/// ~/.config/ytm (or $XDG_CONFIG_HOME/ytm).
+/// Where ytm keeps its settings and sign-in: ~/.config/ytm on Linux
+/// ($XDG_CONFIG_HOME), %APPDATA%\\ytm on Windows, ~/Library/Application
+/// Support/ytm on macOS.
 pub fn config_dir() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
+    Some(dirs::config_dir()?.join("ytm"))
+}
+
+/// The saved cookies: $YTM_COOKIES, else cookies.txt in the config dir.
+pub fn cookies_path() -> std::path::PathBuf {
+    std::env::var_os("YTM_COOKIES")
         .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
-    Some(base.join("ytm"))
+        .or_else(|| config_dir().map(|d| d.join("cookies.txt")))
+        .unwrap_or_default()
+}
+
+/// The saved sign-in (signed out if there is none).
+pub fn load() -> Auth {
+    std::fs::read_to_string(cookies_path()).map(|t| Auth::from_cookies_txt(&t)).unwrap_or_default()
 }
 
 /// The account chosen in the app (an X-Goog-AuthUser index), if one was.

@@ -1,24 +1,103 @@
 //! Sign-in: copies the YouTube/Google cookies out of a browser profile on
-//! this machine into ~/.config/ytm/cookies.txt (mode 600), as the Python
-//! `ytm --login` did through yt-dlp.
+//! this computer into cookies.txt in the config dir (readable only by the
+//! user), or imports a cookies.txt exported by a browser extension.
 //!
-//! Firefox keeps cookies in plain SQLite. Chromium-family browsers encrypt
-//! each value with AES-128-CBC: "v10" values with a fixed key, "v11" with a
-//! key derived from a password in the desktop keyring (Secret Service:
-//! GNOME Keyring, KeePassXC, KWallet's bridge). From database version 24 a
-//! decrypted value starts with a 32-byte hash of its domain.
+//! Firefox keeps cookies in plain SQLite, on every OS. Chromium-family
+//! browsers encrypt each value, differently per OS:
+//! - Linux: AES-128-CBC; "v10" with a fixed key, "v11" with a key from a
+//!   password in the desktop keyring (Secret Service: GNOME Keyring,
+//!   KeePassXC, KWallet's bridge).
+//! - macOS: AES-128-CBC ("v10") with a key from a Keychain password.
+//! - Windows: AES-256-GCM ("v10"/"v11") with a key kept in the profile's
+//!   "Local State", itself encrypted with DPAPI (the user's login). Chrome
+//!   127+ adds "v20" ("app-bound") values that only Chrome itself can
+//!   decrypt: for those, use Firefox or import a cookies.txt.
+//! From database version 24 a decrypted value starts with a 32-byte hash of
+//! its domain.
 
 use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+/// A Chromium-family browser: where it keeps its data on each OS, and the
+/// names its cookie key goes by.
+#[derive(Debug, PartialEq)]
+#[allow(dead_code)] // each OS reads only its own fields
+pub struct Browser {
+    pub name: &'static str,
+    /// Under the config dir (~/.config) on Linux.
+    linux: &'static str,
+    /// Snap and flatpak installs, under the home dir.
+    linux_extra: &'static [&'static str],
+    /// Under ~/Library/Application Support on macOS.
+    mac: &'static str,
+    /// Under %LOCALAPPDATA% on Windows.
+    windows: &'static str,
+    /// Keyring item label ("<x> Safe Storage") and Secret Service attribute
+    /// application=<app> on Linux; Keychain service "<x> Safe Storage" and
+    /// account <mac_account> on macOS.
+    safe_storage: &'static str,
+    app: &'static str,
+    mac_account: &'static str,
+}
+
+pub static CHROMIUM_FAMILY: [Browser; 5] = [
+    Browser {
+        name: "Chrome",
+        linux: "google-chrome",
+        linux_extra: &[".var/app/com.google.Chrome/config/google-chrome"],
+        mac: "Google/Chrome",
+        windows: "Google/Chrome/User Data",
+        safe_storage: "Chrome",
+        app: "chrome",
+        mac_account: "Chrome",
+    },
+    Browser {
+        name: "Chromium",
+        linux: "chromium",
+        linux_extra: &["snap/chromium/common/chromium", ".var/app/org.chromium.Chromium/config/chromium"],
+        mac: "Chromium",
+        windows: "Chromium/User Data",
+        safe_storage: "Chromium",
+        app: "chromium",
+        mac_account: "Chromium",
+    },
+    Browser {
+        name: "Brave",
+        linux: "BraveSoftware/Brave-Browser",
+        linux_extra: &[".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"],
+        mac: "BraveSoftware/Brave-Browser",
+        windows: "BraveSoftware/Brave-Browser/User Data",
+        safe_storage: "Brave",
+        app: "brave",
+        mac_account: "Brave",
+    },
+    Browser {
+        name: "Edge",
+        linux: "microsoft-edge",
+        linux_extra: &[],
+        mac: "Microsoft Edge",
+        windows: "Microsoft/Edge/User Data",
+        safe_storage: "Microsoft Edge",
+        app: "microsoft-edge",
+        mac_account: "Microsoft Edge",
+    },
+    Browser {
+        name: "Vivaldi",
+        linux: "vivaldi",
+        linux_extra: &[],
+        mac: "Vivaldi",
+        windows: "Vivaldi/User Data",
+        safe_storage: "Chrome",
+        app: "chrome",
+        mac_account: "Vivaldi",
+    },
+];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     Firefox,
-    /// Chromium-family; the keyring item is "<safe_storage> Safe Storage",
-    /// with Secret Service attribute application=<app>.
-    Chromium { safe_storage: &'static str, app: &'static str },
+    Chromium(&'static Browser),
 }
 
 /// A browser profile with a cookie store.
@@ -30,6 +109,8 @@ pub struct Profile {
     pub name: String,
     pub kind: Kind,
     pub cookies: PathBuf,
+    /// The browser's data dir (Chromium: holds "Local State").
+    pub user_data: PathBuf,
     /// When its cookie store last changed: the most recently used first.
     pub modified: SystemTime,
 }
@@ -51,63 +132,76 @@ pub struct Cookie {
     pub value: String,
 }
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+fn modified(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).ok().map(|m| m.modified().unwrap_or(SystemTime::UNIX_EPOCH))
+}
+
+/// Where Firefox keeps profiles on this OS.
+fn firefox_roots() -> Vec<PathBuf> {
+    let (home, config) = (dirs::home_dir().unwrap_or_default(), dirs::config_dir().unwrap_or_default());
+    if cfg!(windows) {
+        vec![config.join("Mozilla/Firefox/Profiles")] // %APPDATA%
+    } else if cfg!(target_os = "macos") {
+        vec![config.join("Firefox/Profiles")] // ~/Library/Application Support
+    } else {
+        vec![
+            home.join(".mozilla/firefox"),
+            config.join("mozilla/firefox"), // Firefox 147+ (XDG)
+            home.join("snap/firefox/common/.mozilla/firefox"),
+            home.join(".var/app/org.mozilla.firefox/.mozilla/firefox"),
+        ]
+    }
+}
+
+/// Where a Chromium-family browser keeps its data on this OS.
+fn chromium_roots(b: &Browser) -> Vec<PathBuf> {
+    let home = dirs::home_dir().unwrap_or_default();
+    if cfg!(windows) {
+        vec![dirs::data_local_dir().unwrap_or_default().join(b.windows)] // %LOCALAPPDATA%
+    } else if cfg!(target_os = "macos") {
+        vec![dirs::config_dir().unwrap_or_default().join(b.mac)]
+    } else {
+        let mut v = vec![dirs::config_dir().unwrap_or_default().join(b.linux)];
+        v.extend(b.linux_extra.iter().map(|r| home.join(r)));
+        v
+    }
 }
 
 /// Every profile with a cookie store, most recently used first.
 pub fn profiles() -> Vec<Profile> {
-    let h = home();
     let mut out = Vec::new();
-
-    // Firefox: classic, XDG (Firefox 147+), snap, flatpak.
-    for dir in [
-        h.join(".mozilla/firefox"),
-        h.join(".config/mozilla/firefox"),
-        h.join("snap/firefox/common/.mozilla/firefox"),
-        h.join(".var/app/org.mozilla.firefox/.mozilla/firefox"),
-    ] {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+    for root in firefox_roots() {
+        let Ok(entries) = std::fs::read_dir(&root) else { continue };
         for e in entries.flatten() {
             let cookies = e.path().join("cookies.sqlite");
-            if let Ok(m) = std::fs::metadata(&cookies) {
+            if let Some(m) = modified(&cookies) {
                 // "enrpy0kn.default-esr" -> "default-esr"
                 let dir_name = e.file_name().to_string_lossy().into_owned();
                 let name = dir_name.split_once('.').map_or(dir_name.clone(), |(_, n)| n.to_string());
-                out.push(Profile { browser: "Firefox", name, kind: Kind::Firefox, cookies, modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH) });
+                out.push(Profile { browser: "Firefox", name, kind: Kind::Firefox, cookies, user_data: root.clone(), modified: m });
             }
         }
     }
-
-    // Chromium family: <config>/<Profile>/Cookies (or Network/Cookies).
-    let chromium = [
-        ("Chromium", ".config/chromium", "Chromium", "chromium"),
-        ("Chrome", ".config/google-chrome", "Chrome", "chrome"),
-        ("Brave", ".config/BraveSoftware/Brave-Browser", "Brave", "brave"),
-        ("Edge", ".config/microsoft-edge", "Microsoft Edge", "microsoft-edge"),
-        ("Vivaldi", ".config/vivaldi", "Chrome", "chrome"),
-        ("Chromium", "snap/chromium/common/chromium", "Chromium", "chromium"),
-        ("Chromium", ".var/app/org.chromium.Chromium/config/chromium", "Chromium", "chromium"),
-        ("Chrome", ".var/app/com.google.Chrome/config/google-chrome", "Chrome", "chrome"),
-        ("Brave", ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser", "Brave", "brave"),
-    ];
-    for (browser, rel, safe_storage, app) in chromium {
-        let Ok(entries) = std::fs::read_dir(h.join(rel)) else { continue };
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name != "Default" && !name.starts_with("Profile ") {
-                continue;
-            }
-            for cookies in [e.path().join("Network/Cookies"), e.path().join("Cookies")] {
-                if let Ok(m) = std::fs::metadata(&cookies) {
-                    out.push(Profile {
-                        browser,
-                        name: name.clone(),
-                        kind: Kind::Chromium { safe_storage, app },
-                        cookies,
-                        modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                    });
-                    break;
+    for b in &CHROMIUM_FAMILY {
+        for root in chromium_roots(b) {
+            let Ok(entries) = std::fs::read_dir(&root) else { continue };
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name != "Default" && !name.starts_with("Profile ") {
+                    continue;
+                }
+                for cookies in [e.path().join("Network").join("Cookies"), e.path().join("Cookies")] {
+                    if let Some(m) = modified(&cookies) {
+                        out.push(Profile {
+                            browser: b.name,
+                            name: name.clone(),
+                            kind: Kind::Chromium(b),
+                            cookies,
+                            user_data: root.clone(),
+                            modified: m,
+                        });
+                        break;
+                    }
                 }
             }
         }
@@ -127,10 +221,10 @@ pub fn find(spec: &str) -> Option<Profile> {
 
 /// A copy of the store (and its WAL) in a private temp dir: the browser may
 /// be running and holding the database.
-struct Copy(PathBuf);
+struct TempCopy(PathBuf);
 
-impl Copy {
-    fn of(db: &Path) -> Result<(Copy, PathBuf), String> {
+impl TempCopy {
+    fn of(db: &Path, browser: &str) -> Result<(TempCopy, PathBuf), String> {
         let dir = std::env::temp_dir().join(format!("ytm-login-{}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         #[cfg(unix)]
@@ -138,9 +232,13 @@ impl Copy {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
-        let copy = Copy(dir.clone());
+        let copy = TempCopy(dir.clone());
         let to = dir.join("cookies.db");
-        std::fs::copy(db, &to).map_err(|e| format!("copy {}: {e}", db.display()))?;
+        if let Err(e) = std::fs::copy(db, &to) {
+            // Windows: a running Chromium keeps its cookie file locked.
+            let hint = if cfg!(windows) { format!(" (close {browser} and try again)") } else { String::new() };
+            return Err(format!("can't read {}: {e}{hint}", db.display()));
+        }
         for ext in ["-wal", "-shm"] {
             let side = PathBuf::from(format!("{}{ext}", db.display()));
             if side.exists() {
@@ -151,7 +249,7 @@ impl Copy {
     }
 }
 
-impl Drop for Copy {
+impl Drop for TempCopy {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
@@ -164,11 +262,11 @@ fn wanted(domain: &str) -> bool {
 
 /// The profile's YouTube and Google cookies.
 pub fn read(p: &Profile) -> Result<Vec<Cookie>, String> {
-    let (_copy, db) = Copy::of(&p.cookies)?;
+    let (_copy, db) = TempCopy::of(&p.cookies, p.browser)?;
     let conn = rusqlite::Connection::open(&db).map_err(|e| e.to_string())?;
     match p.kind {
         Kind::Firefox => read_firefox(&conn),
-        Kind::Chromium { safe_storage, app } => read_chromium(&conn, safe_storage, app),
+        Kind::Chromium(b) => read_chromium(&conn, b, &p.user_data),
     }
 }
 
@@ -200,7 +298,7 @@ fn read_firefox(conn: &rusqlite::Connection) -> Result<Vec<Cookie>, String> {
     Ok(rows.filter_map(Result::ok).filter(|c| wanted(&c.domain)).collect())
 }
 
-fn read_chromium(conn: &rusqlite::Connection, safe_storage: &str, app: &str) -> Result<Vec<Cookie>, String> {
+fn read_chromium(conn: &rusqlite::Connection, b: &'static Browser, user_data: &Path) -> Result<Vec<Cookie>, String> {
     let version: i64 = conn
         .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| r.get::<_, String>(0))
         .ok()
@@ -235,7 +333,7 @@ fn read_chromium(conn: &rusqlite::Connection, safe_storage: &str, app: &str) -> 
         .filter(|(c, _)| wanted(&c.domain))
         .collect();
 
-    let mut keys = Keys::new(safe_storage, app);
+    let mut keys = Keys::new(b, user_data);
     let mut out = Vec::new();
     for (mut c, enc) in rows {
         if c.value.is_empty() && !enc.is_empty() {
@@ -247,70 +345,127 @@ fn read_chromium(conn: &rusqlite::Connection, safe_storage: &str, app: &str) -> 
     Ok(out)
 }
 
-struct Keys {
-    safe_storage: String,
-    app: String,
-    /// The v11 key candidates, once looked up: the keyring's, then the
-    /// fallbacks Chromium uses when it has no keyring ("" and "peanuts").
-    v11: Option<Vec<[u8; 16]>>,
-    /// Why the keyring gave no password, if it did not.
-    keyring_err: Option<String>,
+// --- Chromium value decryption ----------------------------------------------
+
+/// A key a value may be encrypted with.
+#[derive(Clone)]
+enum Cipher {
+    /// AES-128-CBC, IV of 16 spaces (Linux, macOS).
+    Cbc([u8; 16]),
+    /// AES-256-GCM, 12-byte nonce first, 16-byte tag last (Windows).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Gcm([u8; 32]),
 }
 
-fn derive(password: &[u8]) -> [u8; 16] {
+/// Chromium's PBKDF2-SHA1 key derivation ("saltysalt", 16 bytes).
+fn derive(password: &[u8], rounds: u32) -> [u8; 16] {
     let mut key = [0u8; 16];
-    pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password, b"saltysalt", 1, &mut key);
+    pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password, b"saltysalt", rounds, &mut key);
     key
 }
 
-impl Keys {
-    fn new(safe_storage: &str, app: &str) -> Keys {
-        Keys { safe_storage: safe_storage.into(), app: app.into(), v11: None, keyring_err: None }
-    }
+fn cbc_decrypt(key: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
+    let mut buf = data.to_vec();
+    let iv = [b' '; 16];
+    let plain = cbc::Decryptor::<aes::Aes128>::new(key.into(), &iv.into()).decrypt_padded_mut::<Pkcs7>(&mut buf).ok()?;
+    Some(plain.to_vec())
+}
 
-    fn v11_keys(&mut self) -> Vec<[u8; 16]> {
-        if self.v11.is_none() {
-            let mut keys = Vec::new();
-            match keyring_password(&self.safe_storage, &self.app) {
-                Ok(pw) => keys.push(derive(&pw)),
-                Err(e) => self.keyring_err = Some(e),
-            }
-            keys.push(derive(b""));
-            keys.push(derive(b"peanuts"));
-            self.v11 = Some(keys);
-        }
-        self.v11.clone().unwrap()
+fn gcm_decrypt(key: &[u8; 32], data: &[u8]) -> Option<Vec<u8>> {
+    use aes_gcm::{Aes256Gcm, KeyInit, aead::Aead};
+    if data.len() < 12 + 16 {
+        return None;
+    }
+    let (nonce, rest) = data.split_at(12);
+    let cipher = Aes256Gcm::new_from_slice(key).ok()?;
+    cipher.decrypt(nonce.try_into().ok()?, rest).ok()
+}
+
+/// A decrypted value as text, without the v24+ domain hash.
+fn plaintext(plain: &[u8], db_version: i64) -> Option<String> {
+    let plain = if db_version >= 24 && plain.len() >= 32 { &plain[32..] } else { plain };
+    std::str::from_utf8(plain).ok().map(String::from)
+}
+
+fn decrypt_with(ciphers: &[Cipher], data: &[u8], db_version: i64) -> Option<String> {
+    ciphers.iter().find_map(|c| {
+        let plain = match c {
+            Cipher::Cbc(k) => cbc_decrypt(k, data)?,
+            Cipher::Gcm(k) => gcm_decrypt(k, data)?,
+        };
+        plaintext(&plain, db_version)
+    })
+}
+
+/// The keys of one browser's store, looked up once.
+struct Keys {
+    browser: &'static Browser,
+    user_data: PathBuf,
+    /// The OS's key candidates, once looked up, or why there are none.
+    found: Option<Result<Vec<Cipher>, String>>,
+}
+
+impl Keys {
+    fn new(browser: &'static Browser, user_data: &Path) -> Keys {
+        Keys { browser, user_data: user_data.to_path_buf(), found: None }
     }
 
     fn decrypt(&mut self, enc: &[u8], db_version: i64) -> Result<String, String> {
         let (prefix, data) = enc.split_at(3.min(enc.len()));
-        let keys = match prefix {
-            b"v10" => vec![derive(b"peanuts")],
-            b"v11" => self.v11_keys(),
+        let ciphers: Vec<Cipher> = match prefix {
+            // Linux "v10": the fixed key, no keyring involved.
+            b"v10" if is_linux_like() => vec![Cipher::Cbc(derive(b"peanuts", 1))],
+            b"v10" | b"v11" => {
+                if self.found.is_none() {
+                    self.found = Some(os_keys(self.browser, &self.user_data));
+                }
+                self.found.clone().unwrap()?
+            }
+            b"v20" => {
+                return Err(format!(
+                    "{} protects its cookies with app-bound encryption, which only {} itself can read. \
+                     Sign in with Firefox instead, or export cookies.txt with a browser extension and import it.",
+                    self.browser.name, self.browser.name
+                ));
+            }
             _ => return Err("unknown cookie encryption".into()),
         };
-        for key in keys {
-            let mut buf = data.to_vec();
-            let iv = [b' '; 16];
-            let Ok(plain) = cbc::Decryptor::<aes::Aes128>::new(&key.into(), &iv.into()).decrypt_padded_mut::<Pkcs7>(&mut buf) else {
-                continue;
-            };
-            // Version 24+: SHA-256 of the domain first.
-            let plain = if db_version >= 24 && plain.len() >= 32 { &plain[32..] } else { plain };
-            if let Ok(s) = std::str::from_utf8(plain) {
-                return Ok(s.to_string());
-            }
-        }
-        Err(match &self.keyring_err {
-            Some(e) => format!("can't decrypt the browser's cookies: their key is in the desktop keyring, which said: {e}"),
-            None => "can't decrypt the browser's cookies (no key fits)".into(),
+        decrypt_with(&ciphers, data, db_version).ok_or_else(|| match &self.found {
+            Some(Err(e)) => format!("can't decrypt {}'s cookies: {e}", self.browser.name),
+            _ => format!("can't decrypt {}'s cookies (no key fits)", self.browser.name),
         })
     }
 }
 
+fn is_linux_like() -> bool {
+    cfg!(all(unix, not(target_os = "macos")))
+}
+
+/// Linux/BSD: the keyring's password, then the keys Chromium uses without one.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn os_keys(b: &Browser, _user_data: &Path) -> Result<Vec<Cipher>, String> {
+    let mut keys = Vec::new();
+    let err = match keyring_password(b.safe_storage, b.app) {
+        Ok(pw) => {
+            keys.push(Cipher::Cbc(derive(&pw, 1)));
+            None
+        }
+        Err(e) => Some(e),
+    };
+    keys.push(Cipher::Cbc(derive(b"", 1)));
+    keys.push(Cipher::Cbc(derive(b"peanuts", 1)));
+    match err {
+        // The fallbacks are worth trying, but say why the keyring failed if they don't fit.
+        Some(e) if keys.len() == 2 => Err(e),
+        _ => Ok(keys),
+    }
+}
+
 /// The browser's "Safe Storage" password from the Secret Service.
+#[cfg(all(unix, not(target_os = "macos")))]
 fn keyring_password(safe_storage: &str, app: &str) -> Result<Vec<u8>, String> {
     use secret_service::{EncryptionType, blocking::SecretService};
+    use std::collections::HashMap;
     let ss = SecretService::connect(EncryptionType::Dh).map_err(|e| format!("no keyring service ({e})"))?;
     let label = format!("{safe_storage} Safe Storage");
     let found = ss.search_items(HashMap::from([("application", app)])).map_err(|e| e.to_string())?;
@@ -331,6 +486,49 @@ fn keyring_password(safe_storage: &str, app: &str) -> Result<Vec<u8>, String> {
     Err(format!("no \"{label}\" in the keyring"))
 }
 
+/// macOS: the Keychain's "<x> Safe Storage" password (macOS may ask to allow it).
+#[cfg(target_os = "macos")]
+fn os_keys(b: &Browser, _user_data: &Path) -> Result<Vec<Cipher>, String> {
+    let service = format!("{} Safe Storage", b.safe_storage);
+    let pw = security_framework::passwords::get_generic_password(&service, b.mac_account)
+        .map_err(|e| format!("no \"{service}\" in the Keychain ({e})"))?;
+    Ok(vec![Cipher::Cbc(derive(&pw, 1003))])
+}
+
+/// Windows: the AES key in "Local State", unwrapped with DPAPI.
+#[cfg(windows)]
+fn os_keys(_b: &Browser, user_data: &Path) -> Result<Vec<Cipher>, String> {
+    use base64::Engine;
+    let text = std::fs::read_to_string(user_data.join("Local State")).map_err(|e| format!("no Local State ({e})"))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let b64 = v["os_crypt"]["encrypted_key"].as_str().ok_or("no os_crypt key in Local State")?;
+    let wrapped = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
+    let wrapped = wrapped.strip_prefix(b"DPAPI").ok_or("unexpected os_crypt key")?;
+    let key = dpapi_unprotect(wrapped)?;
+    let key: [u8; 32] = key.try_into().map_err(|_| "os_crypt key is not 32 bytes".to_string())?;
+    Ok(vec![Cipher::Gcm(key)])
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptUnprotectData};
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    // SAFETY: input points at `data` for the call; output is allocated by
+    // the OS, copied out, then freed with LocalFree.
+    unsafe {
+        if CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, &mut output) == 0 {
+            return Err("DPAPI could not unwrap the browser's key".into());
+        }
+        let out = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        LocalFree(output.pbData as _);
+        Ok(out)
+    }
+}
+
+// --- cookies.txt --------------------------------------------------------------
+
 /// The Netscape cookies.txt that the rest of ytm (and yt-dlp, curl) reads.
 pub fn netscape(cookies: &[Cookie]) -> String {
     let mut s = String::from("# Netscape HTTP Cookie File\n# Written by ytm --login. Private: do not share.\n\n");
@@ -343,20 +541,48 @@ pub fn netscape(cookies: &[Cookie]) -> String {
     s
 }
 
-/// Signs in from a profile: reads its cookies, checks there is a YouTube
-/// session, writes cookies.txt (mode 600). Returns the file and how many
-/// cookies went in.
-pub fn login(p: &Profile) -> Result<(PathBuf, usize), String> {
-    let cookies: Vec<Cookie> = read(p)?
+/// Parses a Netscape cookies.txt (as browser extensions export it).
+pub fn parse_netscape(text: &str) -> Vec<Cookie> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let (line, http_only) = match line.strip_prefix("#HttpOnly_") {
+            Some(l) => (l, true),
+            None => (line, false),
+        };
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.trim_end_matches('\r').split('\t').collect();
+        if f.len() < 7 {
+            continue;
+        }
+        out.push(Cookie {
+            domain: f[0].to_string(),
+            path: f[2].to_string(),
+            secure: f[3].eq_ignore_ascii_case("TRUE"),
+            http_only,
+            expires: f[4].parse().unwrap_or(0),
+            name: f[5].to_string(),
+            value: f[6].to_string(),
+        });
+    }
+    out
+}
+
+/// Keeps the YouTube/Google cookies, checks there is a YouTube session,
+/// writes cookies.txt privately. Returns the file and the cookie count.
+fn save(cookies: Vec<Cookie>, source: &str) -> Result<(PathBuf, usize), String> {
+    let cookies: Vec<Cookie> = cookies
         .into_iter()
+        .filter(|c| wanted(&c.domain))
         // ST-* are short-lived per-page tokens that bloat the header (HTTP 413).
         .filter(|c| !c.name.starts_with("ST-"))
         .collect();
     let signed_in = cookies.iter().any(|c| (c.name == "SAPISID" || c.name == "__Secure-3PAPISID") && c.domain.contains("youtube.com"));
     if !signed_in {
-        return Err(format!("No signed-in YouTube session in {}. Open music.youtube.com there, sign in, then try again.", p.label()));
+        return Err(format!("No signed-in YouTube session in {source}. Open music.youtube.com there, sign in, then try again."));
     }
-    let dir = crate::auth::config_dir().ok_or("no home directory")?;
+    let dir = crate::auth::config_dir().ok_or("no config directory")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("cookies.txt");
     write_private(&path, netscape(&cookies).as_bytes())?;
@@ -367,10 +593,25 @@ pub fn login(p: &Profile) -> Result<(PathBuf, usize), String> {
     Ok((path, cookies.len()))
 }
 
+/// Signs in from a browser profile.
+pub fn login(p: &Profile) -> Result<(PathBuf, usize), String> {
+    save(read(p)?, &p.label())
+}
+
+/// Signs in from a cookies.txt file (exported with a browser extension).
+pub fn import(file: &Path) -> Result<(PathBuf, usize), String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("can't read {}: {e}", file.display()))?;
+    let cookies = parse_netscape(&text);
+    if cookies.is_empty() {
+        return Err(format!("{} is not a cookies.txt (Netscape format)", file.display()));
+    }
+    save(cookies, &file.display().to_string())
+}
+
 /// Removes the saved cookies, the Python version's browser.json, and the
 /// account choice.
 pub fn logout() -> Result<(), String> {
-    let dir = crate::auth::config_dir().ok_or("no home directory")?;
+    let dir = crate::auth::config_dir().ok_or("no config directory")?;
     for f in ["cookies.txt", "browser.json", "account"] {
         match std::fs::remove_file(dir.join(f)) {
             Ok(()) => {}
@@ -381,7 +622,8 @@ pub fn logout() -> Result<(), String> {
     Ok(())
 }
 
-/// Write via a temp file created 0600, then rename over the target.
+/// Write via a temp file (created 0600 on Unix; under the user's own
+/// profile dir on Windows), then rename over the target.
 fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
@@ -396,4 +638,63 @@ fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     f.write_all(data).map_err(|e| e.to_string())?;
     drop(f);
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes::cipher::BlockEncryptMut;
+
+    fn cbc_encrypt(key: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+        let iv = [b' '; 16];
+        let mut buf = plain.to_vec();
+        buf.resize(plain.len() + 16, 0);
+        let n = cbc::Encryptor::<aes::Aes128>::new(key.into(), &iv.into()).encrypt_padded_mut::<Pkcs7>(&mut buf, plain.len()).unwrap().len();
+        buf.truncate(n);
+        buf
+    }
+
+    #[test]
+    fn linux_and_mac_cbc_values() {
+        // v24 layout: 32-byte domain hash, then the value.
+        let mut plain = vec![7u8; 32];
+        plain.extend_from_slice(b"secret-value");
+        for rounds in [1, 1003] {
+            let key = derive(b"pw", rounds);
+            let enc = cbc_encrypt(&key, &plain);
+            assert_eq!(decrypt_with(&[Cipher::Cbc(derive(b"x", 1)), Cipher::Cbc(key)], &enc, 24).as_deref(), Some("secret-value"));
+            // Pre-24 stores have no hash.
+            let enc = cbc_encrypt(&key, b"old-value");
+            assert_eq!(decrypt_with(&[Cipher::Cbc(key)], &enc, 23).as_deref(), Some("old-value"));
+        }
+    }
+
+    #[test]
+    fn windows_gcm_values() {
+        use aes_gcm::{Aes256Gcm, KeyInit, aead::Aead};
+        let key = [9u8; 32];
+        let nonce = [3u8; 12];
+        let mut plain = vec![1u8; 32];
+        plain.extend_from_slice(b"gcm-value");
+        let ct = Aes256Gcm::new_from_slice(&key).unwrap().encrypt((&nonce).into(), plain.as_slice()).unwrap();
+        let mut data = nonce.to_vec();
+        data.extend_from_slice(&ct);
+        assert_eq!(decrypt_with(&[Cipher::Gcm(key)], &data, 24).as_deref(), Some("gcm-value"));
+        assert_eq!(decrypt_with(&[Cipher::Gcm([0u8; 32])], &data, 24), None);
+    }
+
+    #[test]
+    fn cookies_txt_round_trip() {
+        let c = vec![
+            Cookie { domain: ".youtube.com".into(), path: "/".into(), secure: true, http_only: true, expires: 99, name: "SAPISID".into(), value: "a/b".into() },
+            Cookie { domain: "music.youtube.com".into(), path: "/".into(), secure: false, http_only: false, expires: 0, name: "X".into(), value: "y".into() },
+        ];
+        let back = parse_netscape(&netscape(&c));
+        assert_eq!(back.len(), 2);
+        assert!(back[0].http_only && back[0].secure && back[0].name == "SAPISID" && back[0].value == "a/b" && back[0].expires == 99);
+        assert!(!back[1].http_only && back[1].domain == "music.youtube.com");
+        // Windows line endings, as some extensions write.
+        let crlf = netscape(&c).replace('\n', "\r\n");
+        assert_eq!(parse_netscape(&crlf)[1].value, "y");
+    }
 }

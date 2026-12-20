@@ -89,7 +89,7 @@ fn preroll_wait(v: &Value) -> f64 {
 }
 
 /// The player JS a TV-client URL's challenges belong to, with what is worth
-/// keeping between runs in ~/.cache/ytm: its signature timestamp, and the
+/// keeping between runs in the cache dir: its signature timestamp, and the
 /// solver's preprocessed player (0.5 s to solve against, versus 10 s for the
 /// full 3 MB player). The player id changes about weekly.
 struct PlayerJs {
@@ -137,15 +137,14 @@ impl PlayerJs {
     }
 }
 
-/// Small files in $XDG_CACHE_HOME/ytm (~/.cache/ytm). Failures only cost speed.
+/// Small files in the cache dir: ~/.cache/ytm on Linux ($XDG_CACHE_HOME),
+/// %LOCALAPPDATA%\\ytm on Windows, ~/Library/Caches/ytm on macOS.
+/// Failures only cost speed.
 pub mod cache {
     use std::path::PathBuf;
 
     pub fn dir() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-        Some(base.join("ytm"))
+        Some(dirs::cache_dir()?.join("ytm"))
     }
 
     pub fn read(name: &str) -> Option<String> {
