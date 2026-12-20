@@ -19,9 +19,35 @@ const ART: f32 = 88.0;
 const ACCENT: Color32 = Color32::from_rgb(0xff, 0x45, 0x45);
 
 fn main() -> eframe::Result {
-    let cookies = std::env::var("YTM_COOKIES").unwrap_or_else(|_| {
-        format!("{}/.config/ytm/cookies.txt", std::env::var("HOME").unwrap_or_default())
-    });
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--login") => std::process::exit(cli_login(args.get(1).map(String::as_str))),
+        Some("--logout") => std::process::exit(match ytm::login::logout() {
+            Ok(()) => {
+                println!("Signed out (removed the saved cookies).");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        }),
+        Some("--browsers") => {
+            for p in ytm::login::profiles() {
+                println!("{:<28} {}", p.label(), p.cookies.display());
+            }
+            return Ok(());
+        }
+        Some("-h" | "--help") => {
+            println!("ytm                     run\nytm --login [BROWSER[:PROFILE]]   sign in with a browser's YouTube cookies\n                        (firefox, chromium, chrome, brave, edge, vivaldi; default: the\n                        most recently used profile that is signed in)\nytm --browsers          list the browser profiles found\nytm --logout            forget the saved cookies");
+            return Ok(());
+        }
+        _ => {}
+    }
+    let cookies = std::env::var_os("YTM_COOKIES")
+        .map(std::path::PathBuf::from)
+        .or_else(|| ytm::auth::config_dir().map(|d| d.join("cookies.txt")))
+        .unwrap_or_default();
     let mut auth = std::fs::read_to_string(&cookies).map(|t| Auth::from_cookies_txt(&t)).unwrap_or_default();
     // Which Google account: $YTM_AUTHUSER, else the one last chosen in the
     // app, else (once listed) the first Premium one.
@@ -65,6 +91,11 @@ struct App {
     /// The seek bar's value while it is being dragged.
     seek_drag: Option<f64>,
     art: ArtCache,
+    /// The sign-in window: open, its browser profiles, a login in progress.
+    login_open: bool,
+    profiles: Vec<ytm::login::Profile>,
+    login_job: Option<Receiver<Result<String, String>>>,
+    login_msg: String,
 }
 
 impl App {
@@ -73,10 +104,11 @@ impl App {
         ctx.set_visuals(egui::Visuals::dark());
         let mut e = Engine::new(client);
         e.load_accounts(pick_premium);
+        let signed_in = e.signed_in();
         e.status = if e.signed_in() {
             "Signed in. Press / to search, L for liked songs, H for history.".into()
         } else {
-            "Not signed in: run  ytm --login firefox  (or chromium). Press / to search.".into()
+            "Not signed in: use Sign in (bottom right), or run  ytm --login. Press / to search.".into()
         };
         App {
             e,
@@ -87,6 +119,10 @@ impl App {
             focus_search: true,
             seek_drag: None,
             art: ArtCache::new(ctx.clone()),
+            login_open: !signed_in,
+            profiles: if signed_in { Vec::new() } else { ytm::login::profiles() },
+            login_job: None,
+            login_msg: String::new(),
         }
     }
 
@@ -121,7 +157,7 @@ impl App {
 
     /// The terminal version's keys, when no text field has focus.
     fn keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() || self.login_open {
             return;
         }
         let events = ctx.input(|i| i.events.clone());
@@ -219,7 +255,9 @@ impl App {
     /// The Google account in use, and a dropdown of the others.
     fn account_menu(&mut self, ui: &mut egui::Ui) {
         if !self.e.signed_in() {
-            ui.label(RichText::new("signed out").small().color(ACCENT));
+            if ui.button(RichText::new("Sign in…").color(ACCENT)).clicked() {
+                self.open_login();
+            }
             return;
         }
         let current = self.e.account();
@@ -233,6 +271,7 @@ impl App {
             None => format!("Account {current}"),
         };
         let mut pick = None;
+        let mut relogin = false;
         egui::ComboBox::from_id_salt("account")
             .selected_text(selected)
             .width(190.0)
@@ -245,11 +284,93 @@ impl App {
                         pick = Some(a.index);
                     }
                 }
+                ui.separator();
+                if ui.selectable_label(false, "Sign in from another browser…").clicked() {
+                    relogin = true;
+                }
             })
             .response
             .on_hover_text("Which Google account to use (a browser can be signed in to several)");
         if let Some(i) = pick {
             self.e.set_account(i);
+        }
+        if relogin {
+            self.open_login();
+        }
+    }
+
+    fn open_login(&mut self) {
+        self.profiles = ytm::login::profiles();
+        self.login_msg.clear();
+        self.login_open = true;
+    }
+
+    /// The sign-in window: one button per browser profile found.
+    fn login_window(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.login_job {
+            if let Ok(r) = rx.try_recv() {
+                self.login_job = None;
+                match r {
+                    Ok(msg) => {
+                        let cookies = ytm::auth::config_dir().map(|d| d.join("cookies.txt")).unwrap_or_default();
+                        let auth = std::fs::read_to_string(&cookies).map(|t| Auth::from_cookies_txt(&t)).unwrap_or_default();
+                        self.e.set_auth(auth);
+                        self.e.status = msg;
+                        self.login_open = false;
+                    }
+                    Err(e) => self.login_msg = e,
+                }
+            }
+        }
+        if !self.login_open {
+            return;
+        }
+        let mut open = true;
+        let busy = self.login_job.is_some();
+        let mut start = None;
+        egui::Window::new("Sign in to YouTube Music")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label("ytm uses your YouTube sign-in from a browser on this computer. Sign in at music.youtube.com there first, then pick that browser:");
+                ui.add_space(8.0);
+                if self.profiles.is_empty() {
+                    ui.colored_label(ACCENT, "No Firefox or Chromium-family browser profile found.");
+                }
+                for (i, p) in self.profiles.iter().enumerate() {
+                    if ui.add_enabled(!busy, egui::Button::new(p.label()).min_size(Vec2::new(260.0, 28.0))).clicked() {
+                        start = Some(i);
+                    }
+                }
+                ui.add_space(8.0);
+                if busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Reading cookies… (your keyring may ask to be unlocked)");
+                    });
+                } else if !self.login_msg.is_empty() {
+                    ui.colored_label(ACCENT, &self.login_msg);
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new("The cookies are saved in ~/.config/ytm/cookies.txt, readable only by you. Nothing is sent anywhere but YouTube.").small().color(Color32::GRAY));
+            });
+        if !open {
+            self.login_open = false;
+        }
+        if let Some(i) = start {
+            let p = self.profiles[i].clone();
+            let (tx, rx) = channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let r = ytm::login::login(&p).map(|(_, n)| format!("Signed in from {} ({n} cookies)", p.label()));
+                let _ = tx.send(r);
+                ctx.request_repaint();
+            });
+            self.login_job = Some(rx);
+            self.login_msg.clear();
         }
     }
 
@@ -441,6 +562,8 @@ impl eframe::App for App {
         if let Some((pane, i, a)) = act {
             self.act(pane, i, a);
         }
+        let ctx = ui.ctx().clone();
+        self.login_window(&ctx);
     }
 }
 
@@ -490,6 +613,46 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
     let c = if r.hovered() { Color32::WHITE } else { Color32::from_gray(215) };
     paint_icon(ui.painter(), icon, Rect::from_center_size(r.rect.center(), Vec2::splat(12.0)), c);
     r
+}
+
+/// `ytm --login [BROWSER[:PROFILE]]`. Returns the exit code.
+fn cli_login(spec: Option<&str>) -> i32 {
+    let candidates: Vec<ytm::login::Profile> = match spec {
+        Some(s) => match ytm::login::find(s) {
+            Some(p) => vec![p],
+            None => {
+                eprintln!("No {s} profile found. Profiles here (ytm --browsers):");
+                for p in ytm::login::profiles() {
+                    eprintln!("  {}", p.label());
+                }
+                return 1;
+            }
+        },
+        None => ytm::login::profiles(),
+    };
+    if candidates.is_empty() {
+        eprintln!("No Firefox or Chromium-family browser profile found.");
+        return 1;
+    }
+    let mut last = String::new();
+    for p in &candidates {
+        match ytm::login::login(p) {
+            Ok((path, n)) => {
+                println!("Signed in from {}: {n} cookies saved to {} (private to your user).", p.label(), path.display());
+                return 0;
+            }
+            Err(e) => {
+                if spec.is_none() {
+                    eprintln!("{}: {e}", p.label());
+                }
+                last = e;
+            }
+        }
+    }
+    if spec.is_some() {
+        eprintln!("{last}");
+    }
+    1
 }
 
 fn fmt_time(s: f64) -> String {

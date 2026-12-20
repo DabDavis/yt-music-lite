@@ -118,6 +118,17 @@ impl Engine {
         self.spawn(move || Msg::Accounts(c.accounts(), pick_premium));
     }
 
+    /// Signs in afresh (new cookies from `ytm --login` or the sign-in window):
+    /// lists the accounts again and picks the Premium one.
+    pub fn set_auth(&mut self, auth: crate::auth::Auth) {
+        self.client = Arc::new(Client::new(auth));
+        self.generation += 1;
+        self.prepared.clear();
+        self.resolving.clear();
+        self.accounts.clear();
+        self.load_accounts(true);
+    }
+
     /// Acts as another of the signed-in accounts from now on, and remembers
     /// the choice. The track playing carries on; what comes next is resolved
     /// again for the new account.
@@ -294,7 +305,7 @@ impl Engine {
 
     fn library(&mut self, title: &str, f: fn(&Client) -> Result<Vec<Track>, String>) {
         if !self.signed_in() {
-            self.status = "Not signed in: run  ytm --login firefox  (or chromium)".into();
+            self.status = "Not signed in: use Sign in (bottom right), or run  ytm --login".into();
             return;
         }
         self.status = format!("Loading {}…", title.to_lowercase());
