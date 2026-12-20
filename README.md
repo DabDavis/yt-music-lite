@@ -43,8 +43,13 @@ update themselves.
 
 - **Android**: open the APK on the phone and allow your browser or files
   app to install it (Android asks once). Sign in with your Google account
-  on the page ytm opens. It keeps playing in the background, with the
-  song and its controls in the notification and on the lock screen.
+  on the page ytm opens. If Google won't sign you in there ("This browser
+  or app may not be secure"), use *Sign in with a cookies file* instead:
+  copy a `cookies.txt` to the phone, either the one `ytm --login` wrote on
+  your computer (see *Sign in*) or one exported with a
+  browser extension from a browser signed in to music.youtube.com. It
+  keeps playing in the background (Back leaves it playing), with the song
+  and its controls in the notification and on the lock screen.
 
 Or build it: Rust and a C compiler, plus on Linux the ALSA headers
 (`libasound2-dev` or `alsa-lib-devel`):

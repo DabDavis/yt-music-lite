@@ -11,6 +11,7 @@ import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Process;
 import android.provider.Settings;
 import android.text.InputType;
 import android.view.WindowInsets;
@@ -18,6 +19,7 @@ import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.Toast;
+import java.io.ByteArrayOutputStream;
 import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -33,6 +35,7 @@ public class MainActivity extends NativeActivity {
         System.loadLibrary("ytm_android");
     }
 
+    private static final int PICK_COOKIES = 2;
     private String pendingUpdate;
 
     @Override
@@ -54,6 +57,36 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    /** Back (Rust sees the key first): leave the music playing, as a music
+     * app does, rather than finish (see onDestroy). */
+    public void goBack() {
+        runOnUiThread(() -> moveTaskToBack(true));
+    }
+
+    @Override
+    public void onBackPressed() {
+        goBack();
+    }
+
+    /**
+     * The Rust side can't stop and start again: winit ignores onDestroy, so
+     * NativeActivity's would wait for it for ever (frozen), and it can't
+     * make its event loop twice in one process. So the process ends here,
+     * and when Android is only recreating the window (a change it handles
+     * itself, like new wallpaper colours) it starts ytm again.
+     */
+    @Override
+    protected void onDestroy() {
+        boolean again = isChangingConfigurations();
+        stopService(new Intent(this, PlaybackService.class));
+        if (again) {
+            Intent i = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            startActivity(i);
+        }
+        Process.killProcess(Process.myPid());
+        super.onDestroy();
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -68,6 +101,44 @@ public class MainActivity extends NativeActivity {
     /** Google's sign-in page in a web view (LoginActivity). */
     public void signIn() {
         runOnUiThread(() -> startActivity(new Intent(this, LoginActivity.class)));
+    }
+
+    /** The system's file picker for a cookies.txt; its text goes to Native.cookiesFile. */
+    public void pickCookies() {
+        runOnUiThread(() -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            // A cookies.txt comes as text/plain or as anything at all.
+            i.setType("*/*");
+            try {
+                startActivityForResult(i, PICK_COOKIES);
+            } catch (RuntimeException e) {
+                Toast.makeText(this, "No file picker on this phone", Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != PICK_COOKIES || result != RESULT_OK || data == null || data.getData() == null) {
+            return;
+        }
+        Uri uri = data.getData();
+        new Thread(() -> {
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                byte[] b = new byte[1 << 14];
+                int n;
+                // A cookies.txt is a few kilobytes: stop at 4 MB.
+                while ((n = in.read(b)) > 0 && buf.size() < (4 << 20)) {
+                    buf.write(b, 0, n);
+                }
+                Native.cookiesFile(buf.toString("UTF-8"));
+            } catch (Exception e) {
+                Native.cookiesFile("");
+            }
+        }).start();
     }
 
     /** A search box with the system keyboard; the answer goes to Native.search. */

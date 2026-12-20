@@ -613,11 +613,17 @@ pub fn login(p: &Profile) -> Result<(PathBuf, usize), String> {
 /// Signs in from a cookies.txt file (exported with a browser extension).
 pub fn import(file: &Path) -> Result<(PathBuf, usize), String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("can't read {}: {e}", file.display()))?;
-    let cookies = parse_netscape(&text);
+    import_text(&text, &file.display().to_string())
+}
+
+/// Signs in from a cookies.txt's text (Android: a file the user picked);
+/// `source` names it in messages.
+pub fn import_text(text: &str, source: &str) -> Result<(PathBuf, usize), String> {
+    let cookies = parse_netscape(text);
     if cookies.is_empty() {
-        return Err(format!("{} is not a cookies.txt (Netscape format)", file.display()));
+        return Err(format!("{source} is not a cookies.txt (Netscape format)"));
     }
-    save(cookies, &file.display().to_string())
+    save(cookies, source)
 }
 
 /// Signs in from a Cookie header ("NAME=value; NAME2=value2"), as a web

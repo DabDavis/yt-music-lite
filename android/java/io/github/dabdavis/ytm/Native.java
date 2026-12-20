@@ -17,6 +17,9 @@ final class Native {
     /** The web view's cookies for music.youtube.com, once signed in. */
     static native void signedIn(String cookies);
 
+    /** The text of a cookies.txt the user picked. */
+    static native void cookiesFile(String text);
+
     /** The system bars' heights, in dp. */
     static native void insets(float top, float bottom);
 

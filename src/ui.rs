@@ -86,6 +86,15 @@ pub trait Platform {
     fn sign_in(&self) -> bool {
         false
     }
+    /// Can sign in from a cookies.txt the user picks with the system's file
+    /// picker (Android; the computer's sign-in window takes a dropped file).
+    fn picks_cookies(&self) -> bool {
+        false
+    }
+    /// Opens that picker; the result comes through [`send`].
+    fn pick_cookies(&self) {}
+    /// The system's Back (Android): leave ytm playing in the background.
+    fn back(&self) {}
     /// Search is typed in a box of the system's (Android), not the field.
     fn system_keyboard(&self) -> bool {
         false
@@ -431,6 +440,7 @@ impl App {
         };
         let mut pick = None;
         let mut relogin = false;
+        let mut cookies_file = false;
         egui::ComboBox::from_id_salt("account")
             .selected_text(selected)
             .width(190.0)
@@ -448,6 +458,9 @@ impl App {
                 if ui.selectable_label(false, again).clicked() {
                     relogin = true;
                 }
+                if self.platform.picks_cookies() && ui.selectable_label(false, "Sign in with a cookies file…").clicked() {
+                    cookies_file = true;
+                }
             })
             .response
             .on_hover_text("Which Google account to use (a browser can be signed in to several)");
@@ -456,6 +469,9 @@ impl App {
         }
         if relogin {
             self.open_login(e);
+        }
+        if cookies_file {
+            self.platform.pick_cookies();
         }
     }
 
@@ -810,6 +826,19 @@ impl App {
                 if ui.add(egui::Button::new(RichText::new("Sign in").size(17.0).color(Color32::WHITE)).fill(ACCENT).min_size(Vec2::new(200.0, 48.0))).clicked() {
                     self.open_login(e);
                 }
+                if self.platform.picks_cookies() {
+                    // For when Google won't sign in inside an app's web view.
+                    ui.add_space(28.0);
+                    if ui.add(egui::Button::new(RichText::new("Sign in with a cookies file").size(15.0)).min_size(Vec2::new(200.0, 40.0))).clicked() {
+                        self.platform.pick_cookies();
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("A cookies.txt from a computer signed in to music.youtube.com: ytm\u{a0}--login writes one, or export it with a browser extension.")
+                            .size(13.0)
+                            .color(Color32::GRAY),
+                    );
+                }
             });
             return None;
         }
@@ -884,6 +913,8 @@ impl eframe::App for App {
         self.inbound(e);
         if !self.mobile {
             self.keys(ctx, e);
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)) {
+            self.platform.back();
         }
         // Progress moves while playing; otherwise wake now and then for network results.
         let playing = e.now_playing().is_some() && !e.paused();

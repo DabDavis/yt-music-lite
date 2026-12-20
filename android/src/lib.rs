@@ -71,6 +71,15 @@ impl ui::Platform for Android {
         with_activity("signIn", |env, act| env.call_method(act, "signIn", "()V", &[]).map(drop));
         true
     }
+    fn picks_cookies(&self) -> bool {
+        true
+    }
+    fn pick_cookies(&self) {
+        with_activity("pickCookies", |env, act| env.call_method(act, "pickCookies", "()V", &[]).map(drop));
+    }
+    fn back(&self) {
+        with_activity("goBack", |env, act| env.call_method(act, "goBack", "()V", &[]).map(drop));
+    }
     fn system_keyboard(&self) -> bool {
         true
     }
@@ -198,6 +207,16 @@ pub extern "system" fn Java_io_github_dabdavis_ytm_Native_signedIn(mut env: JNIE
     let r = ytm::login::import_header(&header).map(|(_, n)| format!("Signed in ({n} cookies)"));
     if let Err(e) = &r {
         log::warn!("sign-in: {e}");
+    }
+    ui::send(Inbound::SignedIn(r));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_dabdavis_ytm_Native_cookiesFile(mut env: JNIEnv, _: JClass, text: JString) {
+    let text = string(&mut env, &text);
+    let r = ytm::login::import_text(&text, "That file").map(|(_, n)| format!("Signed in from the cookies file ({n} cookies)"));
+    if let Err(e) = &r {
+        log::warn!("cookies file: {e}");
     }
     ui::send(Inbound::SignedIn(r));
 }
