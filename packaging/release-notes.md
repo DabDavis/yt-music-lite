@@ -1,29 +1,25 @@
-ytm now runs on **Linux, Windows and macOS**, and opens on your **Listen again**.
+ytm 0.3.0 adds an **Android app** and **automatic updates**.
 
 ## Downloads
 
 | System | File |
 |---|---|
-| Linux x86_64 (glibc 2.28+: Debian 10+, Ubuntu 20.04+, RHEL 8+, Fedora, Arch) | `ytm-x86_64-linux` |
+| Linux x86_64 (glibc 2.28+) | `ytm-x86_64-linux` |
 | Linux ARM (Raspberry Pi 4/5, ARM laptops) | `ytm-aarch64-linux` |
 | Windows 10/11 | `ytm-x86_64-windows.exe` |
 | macOS 11+ (Apple Silicon and Intel) | `ytm-macos.zip` |
+| **Android 8+** | **`ytm-android.apk`** |
 
 Checksums: `SHA256SUMS.txt`.
 
-- **Linux**: `chmod +x ytm-*-linux` and run it.
-- **Windows**: not code-signed, so SmartScreen may warn: *More info* → *Run anyway*.
-- **macOS**: not notarized, so the first time right-click `ytm.app` → *Open* → *Open*.
-
-The Windows and macOS builds are new and have only been tested by automated builds so far: please report problems in the issues.
-
 ## New
 
-- **Listen again** start screen: YouTube Music's picks from what you play most, then your Replay Mix. Button and key `A` to come back to it.
-- **Sign in on every system**: Firefox everywhere; Chromium, Brave, Edge and Vivaldi on all three (on Windows, close the browser first); Chrome on Linux and macOS. Chrome on Windows locks its cookies to itself since version 127: use Firefox there, or:
-- **Import a cookies.txt** exported by a browser extension, from any browser: drop it on the sign-in window, type its path there, or `ytm --import FILE`.
-- Linux ARM build.
+- **Android app**: the phone layout (tabs, big buttons, tap to play, long-press for more), sign in with your Google account inside the app, search with the phone's keyboard, and it keeps playing in the background and with the screen off, with the song, its art and controls in the notification and on the lock screen. Headset and Bluetooth buttons work.
+- **Automatic updates**: from this version on, ytm downloads new releases itself, checks them, replaces itself and restarts (right away if nothing is playing, else it asks). On Android it downloads the APK and Android asks you to install it. `YTM_NO_UPDATE=1` turns it off.
+- Radio no longer queues a song again under a title like "Song Explicit" or "Song Official Video".
 
-## Upgrading
+## Upgrading from 0.2.0 or earlier
 
-Your sign-in carries over on Linux (`~/.config/ytm/cookies.txt`).
+Download this version by hand once (earlier versions can't update themselves); later versions arrive on their own.
+
+The Windows, macOS and Android builds have been tested less than Linux: please report problems in the issues.

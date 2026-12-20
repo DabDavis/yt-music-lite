@@ -1,4 +1,4 @@
-# ytm: lightweight YouTube Music for Linux, Windows and macOS
+# ytm: lightweight YouTube Music for Linux, Windows, macOS and Android
 
 A small native window (Rust, egui on wgpu) for YouTube Music: search, songs,
 radio, your liked songs and history, with album art. One file: no Python,
@@ -20,10 +20,13 @@ Download from the [releases](https://github.com/DabDavis/yt-music-lite/releases)
 | Linux (ARM: Raspberry Pi 4/5, ARM laptops) | `ytm-aarch64-linux` | the same, with `aarch64` |
 | Windows 10/11 | `ytm-x86_64-windows.exe` | run it; see below |
 | macOS 11+ (Apple Silicon and Intel) | `ytm-macos.zip` | unzip, move `ytm.app` to Applications; see below |
+| Android 8+ | `ytm-android.apk` | open it on the phone; see below |
 
 ytm keeps itself up to date: when a new version is released it downloads
 it (checking its SHA-256), puts it in place of the old one and restarts
-into it, at once if nothing is playing, else when you choose *Restart now*.
+into it, at once if nothing is playing, else when you choose *Restart now*. On
+Android it downloads the new APK and asks you to install it (Android shows
+its own confirmation).
 Set `YTM_NO_UPDATE=1` to turn that off. Copies you build yourself don't
 update themselves.
 
@@ -37,6 +40,11 @@ update themselves.
 - **macOS**: the app is not notarized by Apple, so the first time,
   right-click (Control-click) `ytm.app` and choose *Open*, then *Open*
   again. If macOS still refuses, run `xattr -dr com.apple.quarantine /Applications/ytm.app`.
+
+- **Android**: open the APK on the phone and allow your browser or files
+  app to install it (Android asks once). Sign in with your Google account
+  on the page ytm opens. It keeps playing in the background, with the
+  song and its controls in the notification and on the lock screen.
 
 Or build it: Rust and a C compiler, plus on Linux the ALSA headers
 (`libasound2-dev` or `alsa-lib-devel`):
@@ -109,6 +117,10 @@ Mouse: click selects, double-click plays, right-click for a menu.
 ## Build
 
     cargo build --release          # target/release/ytm
+
+The Android app: `android/build-apk.sh` (needs the Android SDK and NDK, a
+JDK and `cargo-ndk`; see the script) builds `dist/ytm-android.apk`.
+`YTM_MOBILE=1` shows the phone layout on a computer.
 
 The test tools: `streamtest [QUERY]` (checks every audio URL of a song),
 `play [QUERY]` (one song, no window), `enginetest "SCRIPT"` (drives the

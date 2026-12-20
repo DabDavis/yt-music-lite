@@ -56,7 +56,15 @@ fn base_title(title: &str) -> String {
             }
         }
     }
-    let base = fold(&lower[..cut]);
+    // Version words left bare at the end: "I'm Different Explicit",
+    // "Teardrop Official Video".
+    const TAGS: [&str; 14] =
+        ["explicit", "clean", "official", "video", "audio", "lyrics", "lyric", "visualizer", "hd", "hq", "4k", "remastered", "remaster", "version"];
+    let mut words: Vec<&str> = lower[..cut].split_whitespace().collect();
+    while words.len() > 1 && words.last().is_some_and(|w| TAGS.contains(&fold(w).as_str())) {
+        words.pop();
+    }
+    let base = fold(&words.join(" "));
     if base.is_empty() { fold(title) } else { base }
 }
 
@@ -404,6 +412,8 @@ mod tests {
             ("Teardrop - Remastered 2019", "Massive Attack, Elizabeth Fraser"),
             ("TEARDROP (Live)", "Massive Attack & Elizabeth Fraser"),
             ("Teardrop feat. Elizabeth Fraser", "Massive Attack"),
+            ("Teardrop Explicit", "Massive Attack"),
+            ("Teardrop Official Video HD", "Massive Attack"),
         ] {
             assert_eq!(key(t, a), k, "{t} / {a}");
         }
@@ -417,5 +427,7 @@ mod tests {
         // A title that is all brackets or starts with a dash is kept whole.
         assert_ne!(key("(Exchange)", "Massive Attack"), key("(Unfinished Sympathy)", "Massive Attack"));
         assert_ne!(key("- Part 1", "X"), key("- Part 2", "X"));
+        // A one-word title that is a tag word stays itself.
+        assert_ne!(key("Clean", "Taylor Swift"), key("Video", "Taylor Swift"));
     }
 }

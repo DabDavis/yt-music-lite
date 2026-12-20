@@ -6,6 +6,7 @@
 # Needs: ANDROID_HOME (SDK with platforms;android-36, build-tools;36.1.0,
 # an NDK under ndk/), JAVA_HOME (JDK 17+), rustup targets for the ABIs,
 # cargo-ndk (cargo install cargo-ndk), libclang (QuickJS bindings).
+# DEBUGGABLE=1: a test build adb can look inside (run-as); never release it.
 # Signing: YTM_KEYSTORE (+ YTM_KEYSTORE_PASS, YTM_KEY_ALIAS), else a key
 # made once in ~/.config/ytm-build/ytm-release.jks. Keep that file: an
 # update installs over the app only when signed with the same key.
@@ -37,7 +38,8 @@ javac --release 8 -Xlint:-options -classpath "$PLATFORM" -d $B/classes $(find ja
 echo "== Resources"
 "$BT/aapt2" compile --dir res -o $B/res.zip
 "$BT/aapt2" link -o $B/base.apk -I "$PLATFORM" --manifest AndroidManifest.xml \
-    --min-sdk-version 26 --target-sdk-version 35 --version-code "$CODE" --version-name "$VERSION" $B/res.zip
+    --min-sdk-version 26 --target-sdk-version 35 --version-code "$CODE" --version-name "$VERSION" \
+    $( [ "${DEBUGGABLE:-}" = 1 ] && echo --debug-mode ) $B/res.zip
 
 echo "== APK"
 cp $B/base.apk $B/unsigned.apk

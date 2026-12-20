@@ -10,10 +10,15 @@
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject, JString, JValue};
 use jni::sys::{jfloat, jint, jlong, jstring};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use winit::platform::android::activity::AndroidApp;
 use ytm::api::Client;
 use ytm::ui::{self, Inbound};
+
+/// The activity (`MainActivity`, a JNI global reference android-activity
+/// keeps), set by each `android_main`. ndk-context's "context" is the
+/// Application, which hasn't the activity's methods.
+static ACTIVITY: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 /// The system bars' heights (dp, as f32 bits), from `MainActivity`.
 static INSET_TOP: AtomicU32 = AtomicU32::new(0);
@@ -27,12 +32,23 @@ struct Android {
 fn with_activity(what: &str, f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<()>) {
     let r = (|| -> jni::errors::Result<()> {
         let ctx = ndk_context::android_context();
-        // SAFETY: the VM and the activity (a global reference) that
-        // android-activity gives ndk-context, valid while the app runs.
+        // SAFETY: the VM android-activity gives ndk-context, and the
+        // activity's global reference (ACTIVITY), valid while it runs.
         let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
         let mut env = vm.attach_current_thread()?;
-        let act = unsafe { JObject::from_raw(ctx.context().cast()) };
-        f(&mut env, &act)
+        let ptr = ACTIVITY.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return Err(jni::errors::Error::NullPtr("no activity"));
+        }
+        let act = unsafe { JObject::from_raw(ptr.cast()) };
+        let r = f(&mut env, &act);
+        // Say what Java threw (to the log), and clear it: a pending
+        // exception breaks every later JNI call on this thread.
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_describe();
+            let _ = env.exception_clear();
+        }
+        r
     })();
     if let Err(e) = r {
         log::error!("MainActivity.{what}: {e}");
@@ -80,6 +96,7 @@ impl ui::Platform for Android {
 
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
+    ACTIVITY.store(app.activity_as_ptr(), Ordering::Release);
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("ytm"));
     let files = app.internal_data_path().unwrap_or_else(|| "/data/local/tmp".into());
     ytm::auth::set_dirs(files.join("config"), files.join("cache"));
@@ -90,6 +107,22 @@ fn android_main(app: AndroidApp) {
             auth.authuser = n.to_string();
         }
         ui::new_engine(Client::new(auth), chosen.is_none())
+    });
+    // The status line to the log too (adb logcat -s ytm), once.
+    static LOGGER: std::sync::Once = std::sync::Once::new();
+    LOGGER.call_once(|| {
+        let shared = engine.clone();
+        std::thread::spawn(move || {
+            let mut last = String::new();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let now = ui::lock(&shared).status.clone();
+                if now != last {
+                    log::info!("status: {now}");
+                    last = now;
+                }
+            }
+        });
     });
     let options = eframe::NativeOptions { android_app: Some(app), ..Default::default() };
     let platform = Android { files };
