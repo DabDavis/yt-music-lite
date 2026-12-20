@@ -1,10 +1,12 @@
 # On a version tag (v1.2.3): build every platform and publish a GitHub
-# release with the files and their SHA-256 sums. Started by hand (Actions
-# tab, "Run workflow"): only builds them, as downloadable artifacts.
+# release with the files and their SHA-256 sums. When the packaging itself
+# changes, or started by hand (Actions tab, "Run workflow"): only builds
+# them, as downloadable artifacts, to check it.
 name: Release
 on:
   push:
     tags: ["v*"]
+    paths: [".github/workflows/release.yml", "build-release.sh", "packaging/**"]
   workflow_dispatch:
 
 permissions:
