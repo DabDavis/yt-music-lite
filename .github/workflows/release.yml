@@ -6,6 +6,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    # Branch pushes only when these change (tag pushes ignore paths).
+    branches: ["**"]
     paths: [".github/workflows/release.yml", "build-release.sh", "packaging/**"]
   workflow_dispatch:
 
