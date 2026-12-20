@@ -1,6 +1,6 @@
 [package]
 name = "ytm"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "YouTube Music client: InnerTube API, stream URLs, JS challenge solving (no yt-dlp, no deno)"
