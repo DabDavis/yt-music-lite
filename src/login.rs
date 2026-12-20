@@ -448,7 +448,7 @@ fn is_linux_like() -> bool {
 }
 
 /// Linux/BSD: the keyring's password, then the keys Chromium uses without one.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 fn os_keys(b: &Browser, _user_data: &Path) -> Result<Vec<Cipher>, String> {
     let mut keys = Vec::new();
     let err = match keyring_password(b.safe_storage, b.app) {
@@ -468,7 +468,7 @@ fn os_keys(b: &Browser, _user_data: &Path) -> Result<Vec<Cipher>, String> {
 }
 
 /// The browser's "Safe Storage" password from the Secret Service.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 fn keyring_password(safe_storage: &str, app: &str) -> Result<Vec<u8>, String> {
     use secret_service::{EncryptionType, blocking::SecretService};
     use std::collections::HashMap;
@@ -499,6 +499,12 @@ fn os_keys(b: &Browser, _user_data: &Path) -> Result<Vec<Cipher>, String> {
     let pw = security_framework::passwords::get_generic_password(&service, b.mac_account)
         .map_err(|e| format!("no \"{service}\" in the Keychain ({e})"))?;
     Ok(vec![Cipher::Cbc(derive(&pw, 1003))])
+}
+
+/// Android: no browser's store can be read (apps are kept apart).
+#[cfg(target_os = "android")]
+fn os_keys(_b: &Browser, _user_data: &Path) -> Result<Vec<Cipher>, String> {
+    Err("not on Android".into())
 }
 
 /// Windows: the AES key in "Local State", unwrapped with DPAPI.
@@ -612,6 +618,27 @@ pub fn import(file: &Path) -> Result<(PathBuf, usize), String> {
         return Err(format!("{} is not a cookies.txt (Netscape format)", file.display()));
     }
     save(cookies, &file.display().to_string())
+}
+
+/// Signs in from a Cookie header ("NAME=value; NAME2=value2"), as a web
+/// view signed in to music.youtube.com has it (Android).
+pub fn import_header(header: &str) -> Result<(PathBuf, usize), String> {
+    // A web view's cookies carry no expiry: a year, refreshed at each sign-in.
+    let expires = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()) + 365 * 86400;
+    let cookies = header
+        .split(';')
+        .filter_map(|kv| kv.trim().split_once('='))
+        .map(|(k, v)| Cookie {
+            domain: ".youtube.com".into(),
+            path: "/".into(),
+            secure: true,
+            http_only: false,
+            expires,
+            name: k.to_string(),
+            value: v.to_string(),
+        })
+        .collect();
+    save(cookies, "the sign-in page")
 }
 
 /// Removes the saved cookies, the Python version's browser.json, and the

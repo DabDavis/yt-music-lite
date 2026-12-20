@@ -66,7 +66,19 @@ impl Auth {
 /// ($XDG_CONFIG_HOME), %APPDATA%\\ytm on Windows, ~/Library/Application
 /// Support/ytm on macOS.
 pub fn config_dir() -> Option<std::path::PathBuf> {
+    if let Some(d) = DIRS.get() {
+        return Some(d.0.clone());
+    }
     Some(dirs::config_dir()?.join("ytm"))
+}
+
+/// (config, cache): set by an app that is given its own folders (Android).
+pub(crate) static DIRS: std::sync::OnceLock<(std::path::PathBuf, std::path::PathBuf)> = std::sync::OnceLock::new();
+
+/// Keep settings and sign-in in `config`, the cache in `cache` (Android:
+/// the app's private folders). Before anything else; once.
+pub fn set_dirs(config: std::path::PathBuf, cache: std::path::PathBuf) {
+    let _ = DIRS.set((config, cache));
 }
 
 /// The saved cookies: $YTM_COOKIES, else cookies.txt in the config dir.

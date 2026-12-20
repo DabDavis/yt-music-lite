@@ -86,8 +86,11 @@ pub trait Platform {
     fn sign_in(&self) -> bool {
         false
     }
-    /// Asks for a search with the system's keyboard, the answer coming
-    /// through [`send`]. False: type in the search field.
+    /// Search is typed in a box of the system's (Android), not the field.
+    fn system_keyboard(&self) -> bool {
+        false
+    }
+    /// Opens that box; the answer comes through [`send`].
     fn ask_search(&self, _current: &str) -> bool {
         false
     }
@@ -363,11 +366,11 @@ impl App {
     fn top_bar_mobile(&mut self, ui: &mut egui::Ui, e: &mut Engine) {
         let w = ui.available_width();
         // The system keyboard where there is one (Android), else the field.
-        if self.platform.ask_search("") || cfg!(target_os = "android") {
+        if self.platform.system_keyboard() {
             let label = if self.query.is_empty() { "Search songs".to_string() } else { self.query.clone() };
             let b = egui::Button::new(RichText::new(label).color(Color32::GRAY).size(16.0)).min_size(Vec2::new(w, 40.0));
-            if ui.add(b).clicked() && !self.platform.ask_search(&self.query) {
-                self.focus_search = true;
+            if ui.add(b).clicked() {
+                self.platform.ask_search(&self.query);
             }
         } else {
             let r = ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Search songs").desired_width(w).min_size(Vec2::new(w, 36.0)));

@@ -144,6 +144,9 @@ pub mod cache {
     use std::path::PathBuf;
 
     pub fn dir() -> Option<PathBuf> {
+        if let Some(d) = crate::auth::DIRS.get() {
+            return Some(d.1.clone());
+        }
         Some(dirs::cache_dir()?.join("ytm"))
     }
 

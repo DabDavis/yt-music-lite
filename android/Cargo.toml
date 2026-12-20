@@ -1,0 +1,19 @@
+[package]
+name = "ytm-android"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+# libytm_android.so, loaded by the app's NativeActivity (android/java).
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[target.'cfg(target_os = "android")'.dependencies]
+ytm = { path = ".." }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "android-native-activity"] }
+winit = { version = "0.30", features = ["android-native-activity"] }
+jni = "0.21"
+ndk-context = "0.1"
+android_logger = "0.15"
+log = "0.4"
