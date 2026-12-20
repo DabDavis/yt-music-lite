@@ -221,6 +221,57 @@ impl Client {
         self.browse_tracks("FEmusic_history", 1000)
     }
 
+    /// "Listen again" from YouTube Music's home page: the songs it picks
+    /// from what you play most, recently, in its order, then the songs of
+    /// the playlists and mixes in it (its "Replay Mix": your most played),
+    /// each song once. Albums and artists there are skipped. With no
+    /// "Listen again" (too little listening yet): the history.
+    pub fn listen_again(&self, limit: usize) -> Result<Vec<Track>> {
+        let home = self.innertube(MUSIC, "browse", &json!({ "context": Self::music_context(), "browseId": "FEmusic_home" }), &[], true)?;
+        let mut shelves = Vec::new();
+        find_key(&home, "musicCarouselShelfRenderer", &mut shelves);
+        let shelf = shelves
+            .into_iter()
+            .find(|s| runs_text(&s["header"]["musicCarouselShelfBasicHeaderRenderer"]["title"]) == "Listen again");
+        let Some(shelf) = shelf else {
+            return self.history().map(|mut h| {
+                h.truncate(limit);
+                h
+            });
+        };
+        let mut songs = Vec::new();
+        let mut playlists = Vec::new();
+        for item in shelf["contents"].as_array().into_iter().flatten() {
+            let it = &item["musicTwoRowItemRenderer"];
+            let nav = &it["navigationEndpoint"];
+            if let Some(id) = nav["watchEndpoint"]["videoId"].as_str() {
+                // Subtitle: "Song • Artist[, Artist]".
+                let sub = runs_text(&it["subtitle"]);
+                let artist = sub.split_once(" • ").map_or(sub.as_str(), |(_, a)| a).to_string();
+                let mut thumbs = Vec::new();
+                find_key(&it["thumbnailRenderer"], "thumbnails", &mut thumbs);
+                let thumb = thumbs.first().and_then(|t| t.as_array()?.last()?["url"].as_str()).unwrap_or("").to_string();
+                songs.push(Track { video_id: id.to_string(), title: runs_text(&it["title"]), artist, thumb, ..Default::default() });
+            } else if let Some(id) = nav["browseEndpoint"]["browseId"].as_str() {
+                let page = nav["browseEndpoint"]["browseEndpointContextSupportedConfigs"]["browseEndpointContextMusicConfig"]["pageType"].as_str();
+                if page == Some("MUSIC_PAGE_TYPE_PLAYLIST") {
+                    playlists.push(id.to_string());
+                }
+            }
+        }
+        let mut seen: std::collections::HashSet<String> = songs.iter().map(|t| t.video_id.clone()).collect();
+        for id in playlists {
+            if songs.len() >= limit {
+                break;
+            }
+            if let Ok(tracks) = self.browse_tracks(&id, limit) {
+                songs.extend(tracks.into_iter().filter(|t| seen.insert(t.video_id.clone())));
+            }
+        }
+        songs.truncate(limit);
+        Ok(songs)
+    }
+
     /// The "Liked Music" playlist (signed in), up to `limit` tracks.
     pub fn liked(&self, limit: usize) -> Result<Vec<Track>> {
         self.browse_tracks("VLLM", limit)

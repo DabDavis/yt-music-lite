@@ -84,6 +84,7 @@ When the search box is not focused:
 | Key | |
 |---|---|
 | `/` | search |
+| `A` | listen again (the start screen: YouTube Music's picks from what you play most) |
 | `L` / `H` | liked songs / history |
 | Enter | play the selected song |
 | `a` | add to queue |

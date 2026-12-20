@@ -1,7 +1,7 @@
 //! ytm: YouTube Music in a small native window (egui on wgpu).
 //!
 //! The same keys as the terminal version when the search box is not focused:
-//! / search · L liked · H history · Enter play · a add · r radio · space pause ·
+//! / search · A listen again · L liked · H history · Enter play · a add · r radio · space pause ·
 //! n/p next/prev · ←/→ seek 10 s · +/- volume · Tab switch pane · d remove ·
 //! c clear · R auto-radio. Mouse: click selects, double-click plays,
 //! right-click for a menu.
@@ -80,7 +80,7 @@ fn main() -> eframe::Result {
             .with_title("ytm")
             .with_app_id("ytm")
             .with_inner_size([960.0, 600.0])
-            .with_min_inner_size([560.0, 360.0]),
+            .with_min_inner_size([600.0, 360.0]),
         ..Default::default()
     };
     eframe::run_native("ytm", options, Box::new(move |cc| Ok(Box::new(App::new(cc, Client::new(auth), chosen.is_none())))))
@@ -195,6 +195,7 @@ impl App {
             match ev {
                 egui::Event::Text(t) => match t.as_str() {
                     "/" => self.focus_search = true,
+                    "A" => self.e.listen_again(),
                     "L" => self.e.liked(),
                     "H" => self.e.history(),
                     " " => self.e.toggle_pause(),
@@ -251,7 +252,7 @@ impl App {
                 egui::TextEdit::singleline(&mut self.query)
                     .hint_text("Search songs   ( / )")
                     // Room for the buttons and the checkbox.
-                    .desired_width((ui.available_width() - 300.0).clamp(140.0, 420.0)),
+                    .desired_width((ui.available_width() - 470.0).clamp(110.0, 420.0)),
             );
             if self.focus_search {
                 r.request_focus();
@@ -264,6 +265,9 @@ impl App {
             }
             if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                 r.surrender_focus();
+            }
+            if ui.button("Listen again").on_hover_text("A").clicked() {
+                self.e.listen_again();
             }
             if ui.button("Liked").on_hover_text("L").clicked() {
                 self.e.liked();

@@ -136,13 +136,19 @@ fn modified(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).ok().map(|m| m.modified().unwrap_or(SystemTime::UNIX_EPOCH))
 }
 
+/// `base` joined with a relative path written with `/`, one part at a
+/// time, so Windows shows it with its own separator.
+fn sub(base: PathBuf, rel: &str) -> PathBuf {
+    rel.split('/').fold(base, |p, part| p.join(part))
+}
+
 /// Where Firefox keeps profiles on this OS.
 fn firefox_roots() -> Vec<PathBuf> {
     let (home, config) = (dirs::home_dir().unwrap_or_default(), dirs::config_dir().unwrap_or_default());
     if cfg!(windows) {
-        vec![config.join("Mozilla/Firefox/Profiles")] // %APPDATA%
+        vec![sub(config, "Mozilla/Firefox/Profiles")] // %APPDATA%
     } else if cfg!(target_os = "macos") {
-        vec![config.join("Firefox/Profiles")] // ~/Library/Application Support
+        vec![sub(config, "Firefox/Profiles")] // ~/Library/Application Support
     } else {
         vec![
             home.join(".mozilla/firefox"),
@@ -157,9 +163,9 @@ fn firefox_roots() -> Vec<PathBuf> {
 fn chromium_roots(b: &Browser) -> Vec<PathBuf> {
     let home = dirs::home_dir().unwrap_or_default();
     if cfg!(windows) {
-        vec![dirs::data_local_dir().unwrap_or_default().join(b.windows)] // %LOCALAPPDATA%
+        vec![sub(dirs::data_local_dir().unwrap_or_default(), b.windows)] // %LOCALAPPDATA%
     } else if cfg!(target_os = "macos") {
-        vec![dirs::config_dir().unwrap_or_default().join(b.mac)]
+        vec![sub(dirs::config_dir().unwrap_or_default(), b.mac)]
     } else {
         let mut v = vec![dirs::config_dir().unwrap_or_default().join(b.linux)];
         v.extend(b.linux_extra.iter().map(|r| home.join(r)));

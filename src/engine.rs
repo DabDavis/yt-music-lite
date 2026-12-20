@@ -39,6 +39,9 @@ enum Msg {
     Radio(String, bool, Result<Vec<Track>, String>),
 }
 
+const LIKED: &str = "Liked songs";
+const HOME: &str = "Listen again";
+
 pub struct Engine {
     client: Arc<Client>,
     pub queue: Vec<Track>,
@@ -142,7 +145,20 @@ impl Engine {
         self.resolving.clear();
         crate::auth::save_account(index);
         let name = self.accounts.iter().find(|a| a.index == index).map_or(format!("account {index}"), |a| a.name.clone());
+        if self.showing_home() {
+            self.listen_again();
+        }
         self.status = format!("Using {name}");
+    }
+
+    /// Nothing listed yet, or the home list (whose account just changed).
+    fn showing_home(&self) -> bool {
+        self.results_title.is_empty() || self.results_title == HOME
+    }
+
+    /// The home list: YouTube Music's "Listen again".
+    pub fn listen_again(&mut self) {
+        self.library(HOME, |c| c.listen_again(100));
     }
 
     // --- what the UI shows ------------------------------------------------
@@ -300,7 +316,7 @@ impl Engine {
     }
 
     pub fn liked(&mut self) {
-        self.library("Liked songs", |c| c.liked(500));
+        self.library(LIKED, |c| c.liked(500));
     }
 
     fn library(&mut self, title: &str, f: fn(&Client) -> Result<Vec<Track>, String>) {
@@ -324,12 +340,19 @@ impl Engine {
                 Msg::Accounts(list, pick_premium) => {
                     self.accounts = list;
                     let current_premium = self.accounts.iter().any(|a| a.index == self.account() && a.premium);
+                    let mut switched = false;
                     if pick_premium && !current_premium {
                         if let Some(a) = self.accounts.iter().find(|a| a.premium) {
                             let (i, name) = (a.index, a.name.clone());
                             self.set_account(i);
                             self.status = format!("Using your Premium account, {name}");
+                            switched = true;
                         }
+                    }
+                    // The home screen: the account's "Listen again", once
+                    // the account is settled (set_account reloads them itself).
+                    if !switched && self.showing_home() {
+                        self.listen_again();
                     }
                 }
                 Msg::Resolved(_, id, r) => {
