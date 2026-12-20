@@ -14,9 +14,22 @@ const SONGS_FILTER: &str = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
 
 pub type Result<T> = std::result::Result<T, String>;
 
+#[derive(Clone)]
 pub struct Client {
     pub agent: ureq::Agent,
     pub auth: Auth,
+}
+
+/// A Google account the cookies can act as (a browser can be signed in to
+/// several; X-Goog-AuthUser picks one).
+#[derive(Debug, Clone)]
+pub struct Account {
+    /// The X-Goog-AuthUser index.
+    pub index: u32,
+    pub name: String,
+    pub handle: String,
+    pub email: String,
+    pub premium: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -85,6 +98,51 @@ impl Client {
             return Err(format!("POST {endpoint}: HTTP {status}: {msg}"));
         }
         serde_json::from_str(&text).map_err(|e| format!("{endpoint}: bad JSON: {e}"))
+    }
+
+    /// The same cookies, acting as account `index`.
+    pub fn with_account(&self, index: u32) -> Client {
+        let mut c = self.clone();
+        c.auth.authuser = index.to_string();
+        c
+    }
+
+    /// Who this client is signed in as (None: no account at this index).
+    /// Premium is read off the account menu: every other account gets a
+    /// "Get Music Premium" entry there.
+    pub fn account(&self) -> Result<Option<Account>> {
+        let v = self.innertube(MUSIC, "account/account_menu", &json!({ "context": Self::music_context() }), &[], true)?;
+        let mut hdr = Vec::new();
+        find_key(&v, "activeAccountHeaderRenderer", &mut hdr);
+        let Some(h) = hdr.first() else { return Ok(None) };
+        let text = |k: &str| -> String {
+            h[k]["runs"].as_array().map(|r| r.iter().filter_map(|x| x["text"].as_str()).collect()).or_else(|| h[k]["simpleText"].as_str().map(String::from)).unwrap_or_default()
+        };
+        let name = text("accountName");
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let mut texts = Vec::new();
+        find_key(&v, "text", &mut texts);
+        let upsell = texts.iter().filter_map(|t| t.as_str()).any(|t| t.contains("Get Music Premium"));
+        Ok(Some(Account {
+            index: self.auth.authuser.parse().unwrap_or(0),
+            name,
+            handle: text("channelHandle"),
+            email: text("email"),
+            premium: !upsell,
+        }))
+    }
+
+    /// Every account the cookies reach, probing X-Goog-AuthUser 0..8 at once.
+    pub fn accounts(&self) -> Vec<Account> {
+        let handles: Vec<_> = (0..8u32)
+            .map(|n| {
+                let c = self.with_account(n);
+                std::thread::spawn(move || c.account().ok().flatten())
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
     }
 
     fn music_context() -> Value {

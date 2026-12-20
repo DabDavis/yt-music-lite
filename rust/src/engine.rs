@@ -8,7 +8,7 @@
 //! the pre-roll ad wait (the URL refuses for ~5 s after the player request)
 //! for every track but the first.
 
-use crate::api::{Client, Track};
+use crate::api::{Account, Client, Track};
 use crate::player::Player;
 use crate::source::HttpSource;
 use crate::stream::{self, AudioFormat, Timings};
@@ -30,7 +30,10 @@ struct Prepared {
 }
 
 enum Msg {
-    Resolved(String, Result<Prepared, String>),
+    /// (account generation, video id, stream)
+    Resolved(u64, String, Result<Prepared, String>),
+    /// (accounts, switch to the first Premium one)
+    Accounts(Vec<Account>, bool),
     Results(String, Result<Vec<Track>, String>),
     /// (seed video id, start playing the seed, tracks)
     Radio(String, bool, Result<Vec<Track>, String>),
@@ -60,6 +63,11 @@ pub struct Engine {
     pub status: String,
     volume: f32,
     paused: bool,
+    /// The accounts the cookies reach (empty until listed).
+    pub accounts: Vec<Account>,
+    /// Bumped at an account switch: streams resolved before it are dropped
+    /// (a stream URL belongs to the account that asked for it).
+    generation: u64,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -84,6 +92,8 @@ impl Engine {
             status: String::new(),
             volume: 0.7,
             paused: false,
+            accounts: Vec::new(),
+            generation: 0,
             tx,
             rx,
         }
@@ -91,6 +101,37 @@ impl Engine {
 
     pub fn signed_in(&self) -> bool {
         self.client.auth.signed_in()
+    }
+
+    /// The account in use (X-Goog-AuthUser index).
+    pub fn account(&self) -> u32 {
+        self.client.auth.authuser.parse().unwrap_or(0)
+    }
+
+    /// Lists the accounts in the background; with `pick_premium`, switches
+    /// to the first Premium account if the one in use is not Premium.
+    pub fn load_accounts(&mut self, pick_premium: bool) {
+        if !self.signed_in() {
+            return;
+        }
+        let c = self.client.clone();
+        self.spawn(move || Msg::Accounts(c.accounts(), pick_premium));
+    }
+
+    /// Acts as another of the signed-in accounts from now on, and remembers
+    /// the choice. The track playing carries on; what comes next is resolved
+    /// again for the new account.
+    pub fn set_account(&mut self, index: u32) {
+        if index == self.account() {
+            return;
+        }
+        self.client = Arc::new(self.client.with_account(index));
+        self.generation += 1;
+        self.prepared.clear();
+        self.resolving.clear();
+        crate::auth::save_account(index);
+        let name = self.accounts.iter().find(|a| a.index == index).map_or(format!("account {index}"), |a| a.name.clone());
+        self.status = format!("Using {name}");
     }
 
     // --- what the UI shows ------------------------------------------------
@@ -268,7 +309,19 @@ impl Engine {
     pub fn poll(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Resolved(id, r) => {
+                Msg::Resolved(generation, _, _) if generation != self.generation => {}
+                Msg::Accounts(list, pick_premium) => {
+                    self.accounts = list;
+                    let current_premium = self.accounts.iter().any(|a| a.index == self.account() && a.premium);
+                    if pick_premium && !current_premium {
+                        if let Some(a) = self.accounts.iter().find(|a| a.premium) {
+                            let (i, name) = (a.index, a.name.clone());
+                            self.set_account(i);
+                            self.status = format!("Using your Premium account, {name}");
+                        }
+                    }
+                }
+                Msg::Resolved(_, id, r) => {
                     self.resolving.remove(&id);
                     match r {
                         Ok(p) if self.want.as_deref() == Some(id.as_str()) => self.start(p),
@@ -392,10 +445,10 @@ impl Engine {
 
     fn resolve(&mut self, id: &str) {
         self.resolving.insert(id.to_string());
-        let (c, id) = (self.client.clone(), id.to_string());
+        let (c, id, generation) = (self.client.clone(), id.to_string(), self.generation);
         self.spawn(move || {
             let r = prepare(&c, &id);
-            Msg::Resolved(id, r)
+            Msg::Resolved(generation, id, r)
         });
     }
 

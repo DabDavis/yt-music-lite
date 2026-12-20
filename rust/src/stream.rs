@@ -235,7 +235,8 @@ pub fn audio_formats(c: &Client, route: &Route, video_id: &str, t: &mut Timings)
     }
 
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-    let available_at = (now + preroll_wait(&v)).ceil() as u64;
+    let wait = preroll_wait(&v);
+    let available_at = if wait > 0.0 { (now + wait).ceil() as u64 } else { 0 };
 
     // (format, url or None, signature challenge or None, sp)
     let mut raw = Vec::new();

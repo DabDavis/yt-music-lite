@@ -61,3 +61,23 @@ impl Auth {
         Some(format!("SAPISIDHASH {ts}_{hex}"))
     }
 }
+
+/// ~/.config/ytm (or $XDG_CONFIG_HOME/ytm).
+pub fn config_dir() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+    Some(base.join("ytm"))
+}
+
+/// The account chosen in the app (an X-Goog-AuthUser index), if one was.
+pub fn saved_account() -> Option<u32> {
+    std::fs::read_to_string(config_dir()?.join("account")).ok()?.trim().parse().ok()
+}
+
+pub fn save_account(index: u32) {
+    if let Some(d) = config_dir() {
+        let _ = std::fs::create_dir_all(&d);
+        let _ = std::fs::write(d.join("account"), format!("{index}\n"));
+    }
+}

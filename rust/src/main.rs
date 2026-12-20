@@ -22,7 +22,13 @@ fn main() -> eframe::Result {
     let cookies = std::env::var("YTM_COOKIES").unwrap_or_else(|_| {
         format!("{}/.config/ytm/cookies.txt", std::env::var("HOME").unwrap_or_default())
     });
-    let auth = std::fs::read_to_string(&cookies).map(|t| Auth::from_cookies_txt(&t)).unwrap_or_default();
+    let mut auth = std::fs::read_to_string(&cookies).map(|t| Auth::from_cookies_txt(&t)).unwrap_or_default();
+    // Which Google account: $YTM_AUTHUSER, else the one last chosen in the
+    // app, else (once listed) the first Premium one.
+    let chosen = std::env::var("YTM_AUTHUSER").ok().and_then(|s| s.parse::<u32>().ok()).or_else(ytm::auth::saved_account);
+    if let Some(n) = chosen {
+        auth.authuser = n.to_string();
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ytm")
@@ -31,7 +37,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([560.0, 360.0]),
         ..Default::default()
     };
-    eframe::run_native("ytm", options, Box::new(move |cc| Ok(Box::new(App::new(cc, Client::new(auth))))))
+    eframe::run_native("ytm", options, Box::new(move |cc| Ok(Box::new(App::new(cc, Client::new(auth), chosen.is_none())))))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -62,10 +68,11 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, client: Client) -> App {
+    fn new(cc: &eframe::CreationContext<'_>, client: Client, pick_premium: bool) -> App {
         let ctx = &cc.egui_ctx;
         ctx.set_visuals(egui::Visuals::dark());
         let mut e = Engine::new(client);
+        e.load_accounts(pick_premium);
         e.status = if e.signed_in() {
             "Signed in. Press / to search, L for liked songs, H for history.".into()
         } else {
@@ -184,7 +191,8 @@ impl App {
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .hint_text("Search songs   ( / )")
-                    .desired_width(360.0),
+                    // Room for the buttons and the checkbox.
+                    .desired_width((ui.available_width() - 300.0).clamp(140.0, 420.0)),
             );
             if self.focus_search {
                 r.request_focus();
@@ -205,11 +213,44 @@ impl App {
                 self.e.history();
             }
             ui.checkbox(&mut self.e.auto_radio, "Auto-radio").on_hover_text("R: keep the queue topped up with radio");
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let (txt, col) = if self.e.signed_in() { ("signed in", Color32::GRAY) } else { ("signed out", ACCENT) };
-                ui.label(RichText::new(txt).small().color(col));
-            });
         });
+    }
+
+    /// The Google account in use, and a dropdown of the others.
+    fn account_menu(&mut self, ui: &mut egui::Ui) {
+        if !self.e.signed_in() {
+            ui.label(RichText::new("signed out").small().color(ACCENT));
+            return;
+        }
+        let current = self.e.account();
+        let label = |a: &ytm::api::Account| {
+            let who = if !a.email.is_empty() { &a.email } else { &a.handle };
+            format!("{}  {}{}", a.name, who, if a.premium { "  · Premium" } else { "" })
+        };
+        let selected = match self.e.accounts.iter().find(|a| a.index == current) {
+            Some(a) => format!("{}{}", a.name, if a.premium { "  · Premium" } else { "" }),
+            None if self.e.accounts.is_empty() => format!("Account {current}…"),
+            None => format!("Account {current}"),
+        };
+        let mut pick = None;
+        egui::ComboBox::from_id_salt("account")
+            .selected_text(selected)
+            .width(190.0)
+            .show_ui(ui, |ui| {
+                if self.e.accounts.is_empty() {
+                    ui.label("Looking for accounts…");
+                }
+                for a in &self.e.accounts {
+                    if ui.selectable_label(a.index == current, label(a)).clicked() {
+                        pick = Some(a.index);
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Which Google account to use (a browser can be signed in to several)");
+        if let Some(i) = pick {
+            self.e.set_account(i);
+        }
     }
 
     fn now_playing(&mut self, ui: &mut egui::Ui) {
@@ -282,7 +323,14 @@ impl App {
             });
         });
         let loading = if self.e.loading() && track.is_some() { "Loading…  " } else { "" };
-        ui.label(RichText::new(format!("{loading}{}", self.e.status)).small().color(Color32::GRAY));
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                self.account_menu(ui);
+                ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(format!("{loading}{}", self.e.status)).small().color(Color32::GRAY)).truncate());
+                });
+            });
+        });
     }
 
     /// One pane's list. Returns a row action (pane, index, action) to apply.
