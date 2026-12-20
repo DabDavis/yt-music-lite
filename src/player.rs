@@ -35,9 +35,18 @@ struct Shared {
     error: Mutex<Option<String>>,
 }
 
+/// The output stream, only kept so it plays, and dropped to stop it.
+/// cpal's macOS stream isn't `Send` (its callbacks aren't), which would
+/// keep the engine (shared by the window and its timer) on one thread.
+/// Nothing calls into it after it starts, and CoreAudio lets an output
+/// unit be stopped and disposed of from any thread.
+struct KeepAlive(#[allow(dead_code)] cpal::Stream);
+// SAFETY: see above: never used from another thread, only dropped there.
+unsafe impl Send for KeepAlive {}
+
 pub struct Player {
     sh: Arc<Shared>,
-    _stream: cpal::Stream,
+    _stream: KeepAlive,
     pub rate: u32,
     pub channels: u16,
     pub device: String,
@@ -96,7 +105,7 @@ impl Player {
             })
             .map_err(|e| e.to_string())?;
 
-        Ok(Player { sh, _stream: stream, rate, channels, device: name })
+        Ok(Player { sh, _stream: KeepAlive(stream), rate, channels, device: name })
     }
 
     pub fn position(&self) -> f64 {

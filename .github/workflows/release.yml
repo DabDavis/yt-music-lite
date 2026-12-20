@@ -111,18 +111,17 @@ jobs:
           cargo install --locked cargo-ndk
       - name: Build the APK (arm64 phones, x86_64 Chromebooks)
         env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/30.0.14904198
           KEYSTORE_B64: ${{ secrets.YTM_KEYSTORE_B64 }}
           YTM_KEYSTORE_PASS: ${{ secrets.YTM_KEYSTORE_PASS }}
         run: |
           # The release key (an update installs over the app only when
-          # signed with the same one). Without it (a fork), a throwaway key.
+          # signed with the same one). Without it (a fork), build-apk.sh
+          # makes a throwaway one.
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/ytm.jks"
             export YTM_KEYSTORE="$RUNNER_TEMP/ytm.jks"
-          else
-            export HOME="$RUNNER_TEMP"
           fi
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.14904198"
           ABIS="arm64-v8a x86_64" ./android/build-apk.sh
       - uses: actions/upload-artifact@v4
         with:
