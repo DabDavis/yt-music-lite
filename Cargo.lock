@@ -4870,7 +4870,7 @@ dependencies = [
 
 [[package]]
 name = "ytm"
-version = "0.3.1"
+version = "0.2.9"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -4895,7 +4895,7 @@ dependencies = [
 
 [[package]]
 name = "ytm-android"
-version = "0.3.1"
+version = "0.2.9"
 dependencies = [
  "android_logger",
  "eframe",

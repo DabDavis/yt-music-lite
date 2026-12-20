@@ -846,9 +846,10 @@ impl App {
     }
 
     /// A new version is in place: restart into it now if nothing is playing,
-    /// else ask (Android: ask to install it).
-    fn update_banner(&mut self, ui: &mut egui::Ui, e: &mut Engine) {
-        let Some(version) = crate::update::ask() else { return };
+    /// else ask (Android: ask to install it). `top`: the system bar it must
+    /// stay below (a tap there goes to the system). True if shown.
+    fn update_banner(&mut self, ui: &mut egui::Ui, e: &mut Engine, top: f32) -> bool {
+        let Some(version) = crate::update::ask() else { return false };
         let android = self.platform.update_dir().is_some();
         #[cfg(not(target_os = "android"))]
         // Not twice in a row: a program the updater just started only asks.
@@ -857,7 +858,8 @@ impl App {
         }
         let _ = &e;
         let (now, verb) = if android { ("Install now", "is ready to install") } else { ("Restart now", "is ready") };
-        egui::Panel::top("update").frame(egui::Frame::new().fill(Color32::from_rgb(0x2b, 0x31, 0x3d)).inner_margin(8.0)).show(ui, |ui| {
+        let margin = egui::Margin { left: 8, right: 8, top: (top + 8.0).min(120.0) as i8, bottom: 8 };
+        egui::Panel::top("update").frame(egui::Frame::new().fill(Color32::from_rgb(0x2b, 0x31, 0x3d)).inner_margin(margin)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("ytm {version} {verb}.")).color(Color32::WHITE));
                 if ui.button(RichText::new(now).color(ACCENT)).clicked() {
@@ -875,6 +877,7 @@ impl App {
                 }
             });
         });
+        true
     }
 
     /// Takes in what the system sent, and notices playback starting and stopping.
@@ -926,10 +929,11 @@ impl eframe::App for App {
         let mut guard = lock(&shared);
         let e = &mut *guard;
         let margin = egui::Frame::central_panel(ui.style()).inner_margin(10.0);
-        self.update_banner(ui, e);
         let mut act = None;
         if self.mobile {
             let (top, bottom) = self.platform.insets();
+            // The banner, if any, takes the space under the status bar.
+            let top = if self.update_banner(ui, e, top) { 0.0 } else { top };
             let style = ui.style().clone();
             let m = |t: f32, b: f32| {
                 let px = |v: f32| (v + 8.0).min(120.0) as i8;
@@ -941,6 +945,7 @@ impl eframe::App for App {
                 act = self.middle_mobile(ui, e);
             });
         } else {
+            self.update_banner(ui, e, 0.0);
             egui::Panel::top("top").frame(margin).show(ui, |ui| self.top_bar(ui, e));
             egui::Panel::bottom("now").frame(margin).show(ui, |ui| self.now_playing(ui, e));
             egui::CentralPanel::default().frame(margin).show(ui, |ui| {
