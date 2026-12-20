@@ -1,9 +1,11 @@
 # On a version tag (v1.2.3): build every platform and publish a GitHub
-# release with the files and their SHA-256 sums.
+# release with the files and their SHA-256 sums. Started by hand (Actions
+# tab, "Run workflow"): only builds them, as downloadable artifacts.
 name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -65,7 +67,7 @@ jobs:
           cargo build --release --bin ytm --target x86_64-apple-darwin
       - name: ytm.app (universal, ad-hoc signed)
         run: |
-          version=${GITHUB_REF_NAME#v}
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           app=dist/ytm.app/Contents
           mkdir -p "$app/MacOS"
           lipo -create -output "$app/MacOS/ytm" target/aarch64-apple-darwin/release/ytm target/x86_64-apple-darwin/release/ytm
@@ -80,6 +82,7 @@ jobs:
 
   publish:
     needs: [linux, windows, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
