@@ -1,4 +1,0 @@
-yt-dlp[default]
-ytmusicapi
-deno
-pillow

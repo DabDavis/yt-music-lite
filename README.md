@@ -1,34 +1,108 @@
-# ytm — lightweight YouTube Music in the terminal
+# ytm: lightweight YouTube Music for Linux
 
-Python curses UI + `ytmusicapi` (search, radio, liked songs) + `mpv --no-video` (playback via `yt-dlp` + `deno`).
-About 170 MB RAM and ~4% CPU while playing, versus a browser tab's 600 MB+.
+A small native window (Rust, egui on wgpu) for YouTube Music: search, songs,
+radio, your liked songs and history, with album art. One binary: no Python,
+mpv, yt-dlp or deno. It signs in with the YouTube cookies of a browser on the
+same computer.
 
-## Install (Linux)
+About 150 MB of memory and under 2% of one core while playing.
 
-    sudo apt install mpv python3-venv        # or your distro's equivalent
-    git clone https://github.com/dabdavis/yt-music-lite && cd yt-music-lite
-    python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-    ln -s "$PWD/ytm" ~/.local/bin/ytm
+(Earlier versions were a Python terminal app on mpv and yt-dlp; it is in the
+git history before this rewrite.)
 
-## Use
+## Install
 
-    ytm                      # run (symlinked into ~/.local/bin)
-    ytm --login firefox      # sign in once: copies YouTube cookies from a browser profile
-    ytm --login chromium     #   (or firefox:PROFILE). Stored in ~/.config/ytm, mode 600
-    YTM_AUTHUSER=1 ytm --login firefox   # if your Premium account is the 2nd Google account in that browser
+Download `ytm-x86_64-linux` from the
+[releases](https://github.com/DabDavis/yt-music-lite/releases), then:
+
+    chmod +x ytm-x86_64-linux && mv ytm-x86_64-linux ~/.local/bin/ytm
+    ytm
+
+It needs Linux on x86_64 with glibc 2.28 or newer (Debian 10+, Ubuntu
+20.04+, RHEL 8+, Fedora, Arch), ALSA (`libasound.so.2`, on every desktop)
+and a graphics driver with Vulkan or OpenGL.
+
+Or build it (Rust, a C compiler and the ALSA headers: `libasound2-dev` or
+`alsa-lib-devel`):
+
+    git clone https://github.com/DabDavis/yt-music-lite && cd yt-music-lite
+    cargo build --release
+    ln -s "$PWD/target/release/ytm" ~/.local/bin/ytm
+
+## Sign in
+
+Sign in at music.youtube.com in Firefox or a Chromium-family browser
+(Chromium, Chrome, Brave, Edge, Vivaldi), then either pick that browser in
+the window that ytm opens, or run:
+
+    ytm --login                  # the most recently used signed-in profile
+    ytm --login firefox          # or chromium, chrome, brave, edge, vivaldi
+    ytm --login "chromium:Profile 1"
+    ytm --browsers               # list the profiles found
     ytm --logout
 
-Keys: `/` search · `L` liked songs · `H` history · `i` toggle album art · Enter play · `a` add to queue · `r` radio from track ·
-space pause · `n`/`p` next/prev · ←/→ seek 10s · `+`/`-` volume · Tab switch pane ·
-`d` remove from queue · `c` clear · `R` toggle auto-radio (keeps queue topped up) · `q` quit
+The cookies are saved in `~/.config/ytm/cookies.txt`, readable only by you.
+Chromium-family browsers keep the key to their cookies in the desktop
+keyring, which may ask to be unlocked.
 
-Keep `yt-dlp` fresh — YouTube breaks old versions often:
+If the browser is signed in to several Google accounts, choose one in the
+menu at the bottom right. ytm picks a YouTube Premium account on its own
+when there is one: Premium has no pre-roll ad wait, so songs start in about
+a second (other accounts wait ~5 s on the first song).
 
-    .venv/bin/pip install -U "yt-dlp[default]"
+## Keys
 
-Album art is drawn with ▀ half-blocks in 256 colours (needs a 256-colour terminal and ≥26 rows).
-Change `ART` in ytm.py for a bigger/smaller picture. Extra mpv flags: `YTM_MPV_ARGS="--ao=pulse" ytm`.
+When the search box is not focused:
+
+| Key | |
+|---|---|
+| `/` | search |
+| `L` / `H` | liked songs / history |
+| Enter | play the selected song |
+| `a` | add to queue |
+| `r` | start radio from the song |
+| space | pause |
+| `n` / `p` | next / previous |
+| ← / → | seek 10 s |
+| `+` / `-` | volume |
+| Tab | switch between results and queue |
+| `d` | remove from queue |
+| `c` | clear the queue |
+| `R` | auto-radio on/off (keeps the queue topped up) |
+
+Mouse: click selects, double-click plays, right-click for a menu.
+
+## Build
+
+    cargo build --release          # target/release/ytm
+
+The test tools: `streamtest [QUERY]` (checks every audio URL of a song),
+`play [QUERY]` (one song, no window), `enginetest "SCRIPT"` (drives the
+player engine from a script).
+
+The portable release (glibc 2.28, stripped, checked) is built by
+`./build-release.sh` into `dist/ytm-x86_64-linux`. It needs
+[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild)
+(`cargo install cargo-zigbuild`) and zig (`pip install ziglang`).
+
+## How it works
+
+- `api.rs`: YouTube Music's InnerTube API (search, radio, library).
+- `stream.rs`, `jsc.rs`: a song's audio URL from the TV client's player
+  request; its `n` and signature challenges are solved by yt-dlp's EJS
+  scripts (`ejs/`, public domain) in an embedded QuickJS. The solver's
+  reduced player is cached in `~/.cache/ytm`.
+- `source.rs`, `player.rs`: ranged download into memory, AAC decoding
+  (symphonia), output through cpal.
+- `engine.rs`: queue, prefetching the next song, radio.
+- `login.rs`: browser cookies (Firefox SQLite; Chromium AES with the
+  keyring's key).
+- `main.rs`: the window (egui on wgpu).
+
+When YouTube changes its player, the solver scripts in `ejs/` may need
+updating from [yt-dlp/ejs](https://github.com/yt-dlp/ejs).
 
 ## License
 
-MIT
+MIT. `ejs/` is from yt-dlp/ejs (Unlicense), bundling meriyah (ISC) and
+astring (MIT).
