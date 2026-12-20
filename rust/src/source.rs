@@ -85,9 +85,10 @@ impl Progress {
 
 impl HttpSource {
     /// `len`: the file's size (the format's contentLength), or None to ask the server.
-    /// `available_at`: unix seconds before which the URL will refuse (a pre-roll ad's wait).
+    /// `available_at`: unix seconds before which the URL will refuse (a pre-roll ad's
+    /// wait): the download starts then, and reads block until it does. Only a
+    /// missing `len` makes this call itself touch the network.
     pub fn open(agent: ureq::Agent, url: String, len: Option<u64>, available_at: u64) -> Result<HttpSource, String> {
-        wait_until(available_at);
         let len = match len {
             Some(l) => l,
             None => probe_len(&agent, &url)?,
@@ -137,14 +138,14 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
 }
 
-fn wait_until(t: u64) {
-    let n = now();
-    if t > n {
-        std::thread::sleep(Duration::from_secs(t - n));
-    }
-}
-
 fn download(agent: ureq::Agent, url: String, len: u64, available_at: u64, sh: Arc<Shared>) {
+    // Before the ad window ends the URL only answers 403. Reads block meanwhile.
+    while now() < available_at {
+        if sh.state.lock().unwrap().stop {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
     let mut failures = 0;
     loop {
         let (start, end) = {

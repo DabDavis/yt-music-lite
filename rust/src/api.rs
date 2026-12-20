@@ -19,12 +19,16 @@ pub struct Client {
     pub auth: Auth,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Track {
     pub video_id: String,
     pub title: String,
     pub artist: String,
+    pub album: String,
+    /// "3:32", as YouTube shows it ("" if not given).
     pub duration: String,
+    /// The largest thumbnail's URL ("" if none).
+    pub thumb: String,
 }
 
 impl Client {
@@ -95,6 +99,56 @@ impl Client {
         find_key(&v, "musicResponsiveListItemRenderer", &mut items);
         Ok(items.into_iter().filter_map(parse_list_item).collect())
     }
+
+    /// A radio station seeded by a track (about 50 tracks, the seed first),
+    /// as music.youtube.com's "Start radio" (ytmusicapi's get_watch_playlist(radio=True)).
+    pub fn radio(&self, video_id: &str) -> Result<Vec<Track>> {
+        let body = json!({
+            "context": Self::music_context(),
+            "enablePersistentPlaylistPanel": true,
+            "isAudioOnly": true,
+            "tunerSettingValue": "AUTOMIX_SETTING_NORMAL",
+            "videoId": video_id,
+            "playlistId": format!("RDAMVM{video_id}"),
+            "params": "wAEB",
+        });
+        let v = self.innertube(MUSIC, "next", &body, &[], true)?;
+        let mut items = Vec::new();
+        find_key(&v, "playlistPanelVideoRenderer", &mut items);
+        Ok(items.into_iter().filter_map(parse_panel_item).collect())
+    }
+
+    /// Recently played (signed in).
+    pub fn history(&self) -> Result<Vec<Track>> {
+        self.browse_tracks("FEmusic_history", 1000)
+    }
+
+    /// The "Liked Music" playlist (signed in), up to `limit` tracks.
+    pub fn liked(&self, limit: usize) -> Result<Vec<Track>> {
+        self.browse_tracks("VLLM", limit)
+    }
+
+    /// The song rows of a browse page, following continuations up to `limit`.
+    pub fn browse_tracks(&self, browse_id: &str, limit: usize) -> Result<Vec<Track>> {
+        let mut out = Vec::new();
+        let mut v = self.innertube(MUSIC, "browse", &json!({ "context": Self::music_context(), "browseId": browse_id }), &[], true)?;
+        loop {
+            let mut items = Vec::new();
+            find_key(&v, "musicResponsiveListItemRenderer", &mut items);
+            out.extend(items.into_iter().filter_map(parse_list_item));
+            if out.len() >= limit {
+                out.truncate(limit);
+                break;
+            }
+            // Long playlists end in a continuation item holding the next page's token.
+            let mut conts = Vec::new();
+            find_key(&v, "continuationCommand", &mut conts);
+            let Some(token) = conts.first().and_then(|c| c["token"].as_str()) else { break };
+            let body = json!({ "context": Self::music_context(), "continuation": token });
+            v = self.innertube(MUSIC, "browse", &body, &[], true)?;
+        }
+        Ok(out)
+    }
 }
 
 /// Every value under `key`, anywhere in the tree (InnerTube nests results deeply
@@ -119,7 +173,40 @@ fn runs_text(v: &Value) -> String {
     v["text"]["runs"].as_array().map(|r| r.iter().filter_map(|x| x["text"].as_str()).collect()).unwrap_or_default()
 }
 
-/// A song row: column 0 is the title, column 1 "Artist • Album • 3:32".
+fn page_type(run: &Value) -> &str {
+    run["navigationEndpoint"]["browseEndpoint"]["browseEndpointContextSupportedConfigs"]["browseEndpointContextMusicConfig"]["pageType"]
+        .as_str()
+        .unwrap_or("")
+}
+
+fn is_duration(s: &str) -> bool {
+    s.contains(':') && s.chars().all(|c| c.is_ascii_digit() || c == ':')
+}
+
+/// Artist(s), album and a duration from a byline's runs ("Artist • Album • 1987"
+/// or "Artist • 16M views • 3:12"). Runs that link to artist/album pages say what
+/// they are; without links, the first part is taken as the artist.
+fn byline(runs: &[Value]) -> (String, String, String) {
+    let artists: Vec<&str> = runs.iter().filter(|r| page_type(r) == "MUSIC_PAGE_TYPE_ARTIST").filter_map(|r| r["text"].as_str()).collect();
+    let album = runs.iter().find(|r| page_type(r) == "MUSIC_PAGE_TYPE_ALBUM").and_then(|r| r["text"].as_str()).unwrap_or("");
+    let text: String = runs.iter().filter_map(|r| r["text"].as_str()).collect();
+    let parts: Vec<&str> = text.split(" • ").collect();
+    let duration = parts.iter().rev().find(|p| is_duration(p)).unwrap_or(&"").to_string();
+    let artist = if artists.is_empty() {
+        // Unfiltered search rows start "Song • Artist • ..."; skip that label.
+        parts.iter().find(|p| **p != "Song" && **p != "Video").unwrap_or(&"").to_string()
+    } else {
+        artists.join(", ")
+    };
+    (artist, album.to_string(), duration)
+}
+
+fn last_thumb(thumbs: &Value) -> String {
+    thumbs.as_array().and_then(|t| t.last()).and_then(|t| t["url"].as_str()).unwrap_or("").to_string()
+}
+
+/// A song row (search, history, playlists): column 0 the title, column 1 the
+/// byline; the duration in a fixed column or the byline.
 fn parse_list_item(item: &Value) -> Option<Track> {
     let cols = item["flexColumns"].as_array()?;
     let col = |i: usize| cols.get(i).map(|c| &c["musicResponsiveListItemFlexColumnRenderer"]);
@@ -128,10 +215,25 @@ fn parse_list_item(item: &Value) -> Option<Track> {
         .or_else(|| col(0)?["text"]["runs"][0]["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str())?
         .to_string();
     let title = runs_text(col(0)?);
-    let meta = col(1).map(runs_text).unwrap_or_default();
-    let parts: Vec<&str> = meta.split(" • ").collect();
-    let duration = parts.iter().rev().find(|p| p.contains(':') && p.chars().all(|c| c.is_ascii_digit() || c == ':')).unwrap_or(&"").to_string();
-    // Songs rows start "Song • Artist • ..." in unfiltered search; skip that label.
-    let artist = parts.iter().find(|p| **p != "Song").unwrap_or(&"").to_string();
-    Some(Track { video_id, title, artist, duration })
+    let empty = Vec::new();
+    let runs = col(1).and_then(|c| c["text"]["runs"].as_array()).unwrap_or(&empty);
+    let (artist, album, mut duration) = byline(runs);
+    if let Some(fixed) = item["fixedColumns"][0]["musicResponsiveListItemFixedColumnRenderer"]["text"]["runs"][0]["text"].as_str() {
+        if is_duration(fixed) {
+            duration = fixed.to_string();
+        }
+    }
+    let thumb = last_thumb(&item["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"]);
+    Some(Track { video_id, title, artist, album, duration, thumb })
+}
+
+/// A radio/queue row (playlistPanelVideoRenderer).
+fn parse_panel_item(item: &Value) -> Option<Track> {
+    let video_id = item["videoId"].as_str()?.to_string();
+    let title: String = item["title"]["runs"].as_array()?.iter().filter_map(|r| r["text"].as_str()).collect();
+    let empty = Vec::new();
+    let (artist, album, _) = byline(item["longBylineText"]["runs"].as_array().unwrap_or(&empty));
+    let duration = item["lengthText"]["runs"][0]["text"].as_str().unwrap_or("").to_string();
+    let thumb = last_thumb(&item["thumbnail"]["thumbnails"]);
+    Some(Track { video_id, title, artist, album, duration, thumb })
 }

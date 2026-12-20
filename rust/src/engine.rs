@@ -1,0 +1,423 @@
+//! The player behind the UI: the queue, playback, and the network work,
+//! none of which blocks the caller.
+//!
+//! The UI calls the command methods (play, next, search, radio, ...) and
+//! `poll()` once a frame; network work runs on threads and comes back
+//! through a channel that `poll()` drains. While a track plays, the next one
+//! is resolved and its download started, so it starts at once: this hides
+//! the pre-roll ad wait (the URL refuses for ~5 s after the player request)
+//! for every track but the first.
+
+use crate::api::{Client, Track};
+use crate::player::Player;
+use crate::source::HttpSource;
+use crate::stream::{self, AudioFormat, Timings};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+/// Radio tops the queue up when fewer than this many tracks are left.
+const RADIO_LOW: usize = 3;
+/// A prepared stream older than this is resolved again (URLs last ~6 h).
+const PREPARED_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// A track's stream, resolved and downloading.
+struct Prepared {
+    fmt: AudioFormat,
+    src: HttpSource,
+    at: Instant,
+}
+
+enum Msg {
+    Resolved(String, Result<Prepared, String>),
+    Results(String, Result<Vec<Track>, String>),
+    /// (seed video id, start playing the seed, tracks)
+    Radio(String, bool, Result<Vec<Track>, String>),
+}
+
+pub struct Engine {
+    client: Arc<Client>,
+    pub queue: Vec<Track>,
+    /// Index into `queue` of the track playing (or being started).
+    pub current: Option<usize>,
+    player: Option<Player>,
+    /// The playing track's stream, kept (it shares the download buffer) so
+    /// going back to it, or replaying it, starts at once.
+    playing: Option<(String, Prepared)>,
+    /// The track `current` is waiting on to start: its stream is resolving.
+    want: Option<String>,
+    duration: Option<f64>,
+    prepared: HashMap<String, Prepared>,
+    resolving: HashSet<String>,
+    /// Keep the queue topped up from radio seeded by its last track.
+    pub auto_radio: bool,
+    radio_pending: bool,
+    /// The last search or library listing.
+    pub results: Vec<Track>,
+    pub results_title: String,
+    /// A one-line message for the user (what happened, what failed).
+    pub status: String,
+    volume: f32,
+    paused: bool,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+}
+
+impl Engine {
+    pub fn new(client: Client) -> Engine {
+        let (tx, rx) = channel();
+        Engine {
+            client: Arc::new(client),
+            queue: Vec::new(),
+            current: None,
+            player: None,
+            playing: None,
+            want: None,
+            duration: None,
+            prepared: HashMap::new(),
+            resolving: HashSet::new(),
+            auto_radio: true,
+            radio_pending: false,
+            results: Vec::new(),
+            results_title: String::new(),
+            status: String::new(),
+            volume: 0.7,
+            paused: false,
+            tx,
+            rx,
+        }
+    }
+
+    pub fn signed_in(&self) -> bool {
+        self.client.auth.signed_in()
+    }
+
+    // --- what the UI shows ------------------------------------------------
+
+    pub fn now_playing(&self) -> Option<&Track> {
+        self.queue.get(self.current?)
+    }
+    /// Seconds into the current track.
+    pub fn position(&self) -> f64 {
+        self.player.as_ref().map_or(0.0, |p| p.position())
+    }
+    pub fn duration(&self) -> Option<f64> {
+        self.duration
+    }
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+    /// The current track is resolving or buffering, not yet sounding.
+    pub fn loading(&self) -> bool {
+        self.want.is_some() || self.player.as_ref().is_some_and(|p| p.position() == 0.0 && !self.paused)
+    }
+
+    // --- commands ---------------------------------------------------------
+
+    pub fn play_index(&mut self, i: usize) {
+        let Some(t) = self.queue.get(i) else { return };
+        let id = t.video_id.clone();
+        self.current = Some(i);
+        self.player = None; // stops the old track
+        if let Some((old, p)) = self.playing.take() {
+            self.prepared.insert(old, p);
+        }
+        self.duration = None;
+        self.paused = false;
+        let fresh = self.prepared.get(&id).is_some_and(|p| p.at.elapsed() < PREPARED_MAX_AGE);
+        if !fresh {
+            self.prepared.remove(&id);
+        }
+        match self.prepared.remove(&id) {
+            Some(p) => self.start(p),
+            None => {
+                self.want = Some(id.clone());
+                self.resolve(&id);
+            }
+        }
+    }
+
+    pub fn next(&mut self) {
+        match self.current {
+            Some(i) if i + 1 < self.queue.len() => self.play_index(i + 1),
+            _ => {
+                self.player = None;
+                self.want = None;
+                self.status = "End of queue".into();
+            }
+        }
+    }
+
+    /// Back a track, or to the start of this one if it has played a while.
+    pub fn prev(&mut self) {
+        if self.position() > 3.0 {
+            self.seek_to(0.0);
+        } else if let Some(i) = self.current.filter(|&i| i > 0) {
+            self.play_index(i - 1);
+        }
+    }
+
+    pub fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        if let Some(p) = &self.player {
+            p.set_paused(self.paused);
+        }
+    }
+
+    pub fn seek_to(&mut self, secs: f64) {
+        let max = self.duration.map_or(f64::MAX, |d| (d - 1.0).max(0.0));
+        if let Some(p) = &self.player {
+            p.seek(secs.clamp(0.0, max));
+        }
+    }
+
+    pub fn seek_by(&mut self, delta: f64) {
+        self.seek_to(self.position() + delta);
+    }
+
+    pub fn set_volume(&mut self, v: f32) {
+        self.volume = v.clamp(0.0, 1.5);
+        if let Some(p) = &self.player {
+            p.set_volume(self.volume);
+        }
+    }
+
+    /// Appends tracks; `play` starts the first of them.
+    pub fn enqueue(&mut self, tracks: Vec<Track>, play: bool) {
+        let start = self.queue.len();
+        let n = tracks.len();
+        self.queue.extend(tracks);
+        if play && n > 0 {
+            self.play_index(start);
+        } else if self.current.is_none() && n > 0 && self.player.is_none() && self.want.is_none() {
+            self.play_index(start);
+        }
+    }
+
+    /// Removes a queue entry, keeping the current track playing.
+    pub fn remove(&mut self, i: usize) {
+        if i >= self.queue.len() {
+            return;
+        }
+        if self.current == Some(i) {
+            self.queue.remove(i);
+            if i < self.queue.len() {
+                self.play_index(i);
+            } else {
+                self.current = None;
+                self.player = None;
+                self.want = None;
+            }
+            return;
+        }
+        self.queue.remove(i);
+        if let Some(c) = self.current.filter(|&c| c > i) {
+            self.current = Some(c - 1);
+        }
+    }
+
+    /// Empties the queue except for the track playing.
+    pub fn clear(&mut self) {
+        match self.current.and_then(|c| self.queue.get(c).cloned()) {
+            Some(t) => {
+                self.queue = vec![t];
+                self.current = Some(0);
+            }
+            None => self.queue.clear(),
+        }
+    }
+
+    /// Queues a radio station from `track` and plays the track.
+    pub fn start_radio(&mut self, track: Track) {
+        self.status = format!("Starting radio from {}…", track.title);
+        self.spawn_radio(track.video_id, true);
+    }
+
+    pub fn search(&mut self, query: &str) {
+        self.status = format!("Searching “{query}”…");
+        let (c, q) = (self.client.clone(), query.to_string());
+        self.spawn(move || Msg::Results(format!("Search: {q}"), c.search_songs(&q)));
+    }
+
+    pub fn history(&mut self) {
+        self.library("History", |c| c.history());
+    }
+
+    pub fn liked(&mut self) {
+        self.library("Liked songs", |c| c.liked(500));
+    }
+
+    fn library(&mut self, title: &str, f: fn(&Client) -> Result<Vec<Track>, String>) {
+        if !self.signed_in() {
+            self.status = "Not signed in: run  ytm --login firefox  (or chromium)".into();
+            return;
+        }
+        self.status = format!("Loading {}…", title.to_lowercase());
+        let (c, title) = (self.client.clone(), title.to_string());
+        self.spawn(move || Msg::Results(title, f(&c)));
+    }
+
+    // --- the loop ---------------------------------------------------------
+
+    /// Call often (each frame): takes in finished network work, moves to the
+    /// next track at the end of one, prefetches, tops up radio.
+    pub fn poll(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Resolved(id, r) => {
+                    self.resolving.remove(&id);
+                    match r {
+                        Ok(p) if self.want.as_deref() == Some(id.as_str()) => self.start(p),
+                        Ok(p) => {
+                            self.prepared.insert(id, p);
+                        }
+                        Err(e) => {
+                            if self.want.as_deref() == Some(id.as_str()) {
+                                self.want = None;
+                                self.status = format!("Can't play that track: {e}");
+                                // Skip it rather than stop the music.
+                                self.next();
+                            }
+                        }
+                    }
+                }
+                Msg::Results(title, r) => match r {
+                    Ok(tracks) => {
+                        self.status = format!("{}: {} tracks", title, tracks.len());
+                        self.results = tracks;
+                        self.results_title = title;
+                    }
+                    Err(e) => self.status = format!("{title} failed: {e}"),
+                },
+                Msg::Radio(seed, play, r) => {
+                    self.radio_pending = false;
+                    match r {
+                        Ok(tracks) => self.add_radio(&seed, play, tracks),
+                        Err(e) => self.status = format!("Radio failed: {e}"),
+                    }
+                }
+            }
+        }
+
+        if let Some(p) = &self.player {
+            if let Some(e) = p.error() {
+                self.status = format!("Playback failed: {e}");
+                self.next();
+            } else if p.finished() {
+                self.next();
+            }
+        }
+
+        // Prefetch the next track once this one is sounding.
+        if let (Some(i), Some(p)) = (self.current, &self.player) {
+            if p.position() > 0.5 {
+                if let Some(next) = self.queue.get(i + 1) {
+                    let id = next.video_id.clone();
+                    if !self.prepared.contains_key(&id) && !self.resolving.contains(&id) {
+                        self.resolve(&id);
+                    }
+                }
+            }
+        }
+
+        // Radio top-up.
+        if self.auto_radio && !self.radio_pending {
+            let left = self.current.map_or(self.queue.len(), |c| self.queue.len() - c - 1);
+            if left < RADIO_LOW {
+                if let Some(seed) = self.queue.last().map(|t| t.video_id.clone()) {
+                    self.spawn_radio(seed, false);
+                }
+            }
+        }
+
+        // Drop prepared streams for tracks no longer just ahead.
+        if self.prepared.len() > 2 {
+            let keep: HashSet<String> = self.current.into_iter().flat_map(|c| c.saturating_sub(1)..c + 3).filter_map(|i| self.queue.get(i)).map(|t| t.video_id.clone()).collect();
+            self.prepared.retain(|id, _| keep.contains(id));
+        }
+    }
+
+    fn start(&mut self, p: Prepared) {
+        self.want = None;
+        self.duration = p.fmt.duration_ms.map(|d| d as f64 / 1000.0);
+        let keep = Prepared { fmt: p.fmt.clone(), src: p.src.reopen(), at: p.at };
+        if let Some(id) = self.now_playing().map(|t| t.video_id.clone()) {
+            self.playing = Some((id, keep));
+        }
+        match Player::start(p.src) {
+            Ok(player) => {
+                player.set_volume(self.volume);
+                player.set_paused(self.paused);
+                self.player = Some(player);
+            }
+            Err(e) => self.status = format!("Audio output failed: {e}"),
+        }
+    }
+
+    fn add_radio(&mut self, seed: &str, play: bool, tracks: Vec<Track>) {
+        let have: HashSet<&str> = self.queue.iter().map(|t| t.video_id.as_str()).collect();
+        if play {
+            // Seed first (radio usually returns it first anyway), then the station.
+            let mut list: Vec<Track> = Vec::new();
+            let seed_track = tracks.iter().find(|t| t.video_id == seed).cloned();
+            if let Some(t) = seed_track.or_else(|| self.results.iter().find(|t| t.video_id == seed).cloned()) {
+                list.push(t);
+            }
+            list.extend(tracks.into_iter().filter(|t| t.video_id != seed && !have.contains(t.video_id.as_str())));
+            self.status = format!("Radio: {} tracks queued", list.len());
+            self.enqueue(list, true);
+        } else {
+            let new: Vec<Track> = tracks.into_iter().filter(|t| !have.contains(t.video_id.as_str())).take(20).collect();
+            if new.is_empty() {
+                // Nothing new from this seed; stop asking until the queue changes.
+                self.auto_radio = false;
+                self.status = "Radio found nothing new; auto-radio off".into();
+            }
+            self.queue.extend(new);
+        }
+    }
+
+    fn spawn_radio(&mut self, seed: String, play: bool) {
+        self.radio_pending = true;
+        let c = self.client.clone();
+        self.spawn(move || {
+            let r = c.radio(&seed);
+            Msg::Radio(seed, play, r)
+        });
+    }
+
+    fn resolve(&mut self, id: &str) {
+        self.resolving.insert(id.to_string());
+        let (c, id) = (self.client.clone(), id.to_string());
+        self.spawn(move || {
+            let r = prepare(&c, &id);
+            Msg::Resolved(id, r)
+        });
+    }
+
+    fn spawn(&self, f: impl FnOnce() -> Msg + Send + 'static) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+    }
+}
+
+/// Resolves a track's AAC stream and starts its download.
+fn prepare(c: &Client, video_id: &str) -> Result<Prepared, String> {
+    let route = if c.auth.signed_in() { stream::tv() } else { stream::visionos() };
+    let formats = stream::audio_formats(c, &route, video_id, &mut Timings::default())?;
+    // AAC in mp4 is what symphonia decodes (the webm formats are Opus).
+    let fmt = formats
+        .iter()
+        .find(|f| f.itag == 140)
+        .or_else(|| formats.iter().find(|f| f.mime.starts_with("audio/mp4")))
+        .ok_or("no AAC stream")?
+        .clone();
+    let src = HttpSource::open(c.agent.clone(), fmt.url.clone(), fmt.content_length, fmt.available_at)?;
+    Ok(Prepared { fmt, src, at: Instant::now() })
+}
