@@ -14,6 +14,10 @@ on:
 permissions:
   contents: write
 
+# Release builds update themselves (src/update.rs); `cargo build` ones don't.
+env:
+  YTM_UPDATES: "1"
+
 jobs:
   linux:
     strategy:
@@ -78,11 +82,15 @@ jobs:
           sed "s/VERSION/$version/g" packaging/macos/Info.plist > "$app/Info.plist"
           codesign --force --deep -s - dist/ytm.app
           lipo -info "$app/MacOS/ytm"
+          # The program alone, for the updater to put inside an installed ytm.app.
+          cp "$app/MacOS/ytm" dist/ytm-macos-universal
           cd dist && ditto -c -k --keepParent ytm.app ytm-macos.zip
       - uses: actions/upload-artifact@v4
         with:
           name: macos
-          path: dist/ytm-macos.zip
+          path: |
+            dist/ytm-macos.zip
+            dist/ytm-macos-universal
 
   publish:
     needs: [linux, windows, macos]
@@ -99,9 +107,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          chmod +x ytm-*-linux
+          chmod +x ytm-*-linux ytm-macos-universal
           sha256sum ytm-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          # The updater's manifest: version, then per platform its file, SHA-256, size.
+          {
+            echo "version ${GITHUB_REF_NAME#v}"
+            for p in linux-x86_64:ytm-x86_64-linux linux-aarch64:ytm-aarch64-linux \
+                     windows-x86_64:ytm-x86_64-windows.exe macos:ytm-macos-universal; do
+              f=${p#*:}
+              if [ -f "$f" ]; then echo "${p%%:*} $f $(sha256sum "$f" | cut -d' ' -f1) $(stat -c%s "$f")"; fi
+            done
+          } > update.txt
+          cat update.txt
           notes=../packaging/release-notes.md
           [ -f "$notes" ] || notes=/dev/null
-          gh release create "$GITHUB_REF_NAME" ytm-* SHA256SUMS.txt --title "ytm ${GITHUB_REF_NAME#v}" --notes-file "$notes" --verify-tag
+          gh release create "$GITHUB_REF_NAME" ytm-* SHA256SUMS.txt update.txt --title "ytm ${GITHUB_REF_NAME#v}" --notes-file "$notes" --verify-tag

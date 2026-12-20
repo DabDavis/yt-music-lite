@@ -21,6 +21,12 @@ Download from the [releases](https://github.com/DabDavis/yt-music-lite/releases)
 | Windows 10/11 | `ytm-x86_64-windows.exe` | run it; see below |
 | macOS 11+ (Apple Silicon and Intel) | `ytm-macos.zip` | unzip, move `ytm.app` to Applications; see below |
 
+ytm keeps itself up to date: when a new version is released it downloads
+it (checking its SHA-256), puts it in place of the old one and restarts
+into it, at once if nothing is playing, else when you choose *Restart now*.
+Set `YTM_NO_UPDATE=1` to turn that off. Copies you build yourself don't
+update themselves.
+
 `SHA256SUMS.txt` lists each file's checksum (`sha256sum -c SHA256SUMS.txt --ignore-missing`).
 
 - **Linux**: glibc 2.28 or newer (Debian 10+, Ubuntu 20.04+, RHEL 8+,

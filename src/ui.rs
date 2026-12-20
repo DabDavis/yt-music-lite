@@ -98,6 +98,13 @@ pub trait Platform {
     fn insets(&self) -> (f32, f32) {
         (0.0, 0.0)
     }
+    /// Where a downloaded update waits to be installed (Android, whose app
+    /// can't replace itself); None: the program replaces itself.
+    fn update_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// Hands a downloaded update to the system's installer (Android).
+    fn install_update(&self, _path: &std::path::Path) {}
 }
 
 pub struct Desktop;
@@ -177,6 +184,8 @@ impl App {
         let ctx = &cc.egui_ctx;
         ctx.set_visuals(egui::Visuals::dark());
         let mobile = platform.mobile();
+        let repaint = ctx.clone();
+        crate::update::start(move || repaint.request_repaint(), platform.update_dir());
         let signed_in = {
             let mut e = lock(&engine);
             if e.status.is_empty() {
@@ -601,6 +610,12 @@ impl App {
 
     fn status_line(&mut self, ui: &mut egui::Ui, e: &mut Engine, playing_something: bool) {
         let loading = if e.loading() && playing_something { "Loading…  " } else { "" };
+        let loading = match crate::update::state() {
+            crate::update::State::Downloading { version, got, total } if total > 0 => {
+                format!("{loading}Downloading ytm {version}: {}%  ·  ", got * 100 / total)
+            }
+            _ => loading.to_string(),
+        };
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 self.account_menu(ui, e);
@@ -798,6 +813,38 @@ impl App {
         self.list(ui, e, self.focus)
     }
 
+    /// A new version is in place: restart into it now if nothing is playing,
+    /// else ask (Android: ask to install it).
+    fn update_banner(&mut self, ui: &mut egui::Ui, e: &mut Engine) {
+        let Some(version) = crate::update::ask() else { return };
+        let android = self.platform.update_dir().is_some();
+        #[cfg(not(target_os = "android"))]
+        // Not twice in a row: a program the updater just started only asks.
+        if !android && e.now_playing().is_none() && std::env::var_os("YTM_UPDATED").is_none() {
+            crate::update::restart();
+        }
+        let _ = &e;
+        let (now, verb) = if android { ("Install now", "is ready to install") } else { ("Restart now", "is ready") };
+        egui::Panel::top("update").frame(egui::Frame::new().fill(Color32::from_rgb(0x2b, 0x31, 0x3d)).inner_margin(8.0)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("ytm {version} {verb}.")).color(Color32::WHITE));
+                if ui.button(RichText::new(now).color(ACCENT)).clicked() {
+                    if let crate::update::State::Ready { path, .. } = crate::update::state() {
+                        if android {
+                            self.platform.install_update(&path);
+                        } else {
+                            #[cfg(not(target_os = "android"))]
+                            crate::update::restart();
+                        }
+                    }
+                }
+                if ui.button("Later").clicked() {
+                    crate::update::decline(&version);
+                }
+            });
+        });
+    }
+
     /// Takes in what the system sent, and notices playback starting and stopping.
     fn inbound(&mut self, e: &mut Engine) {
         let msgs: Vec<Inbound> = inbox().1.lock().map(|rx| rx.try_iter().collect()).unwrap_or_default();
@@ -845,6 +892,7 @@ impl eframe::App for App {
         let mut guard = lock(&shared);
         let e = &mut *guard;
         let margin = egui::Frame::central_panel(ui.style()).inner_margin(10.0);
+        self.update_banner(ui, e);
         let mut act = None;
         if self.mobile {
             let (top, bottom) = self.platform.insets();

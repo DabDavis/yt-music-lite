@@ -7,3 +7,4 @@ pub mod player;
 pub mod source;
 pub mod stream;
 pub mod ui;
+pub mod update;
